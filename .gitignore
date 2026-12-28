@@ -1,0 +1,10 @@
+node_modules/
+dist/
+server/logiveil.db*
+server/chorus.db*
+server/uploads/*
+!server/uploads/.gitkeep
+.env
+*.log
+.DS_Store
+Thumbs.db

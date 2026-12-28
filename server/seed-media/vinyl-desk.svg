@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675">
+  <defs>
+    <linearGradient id="wall" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2D221E"/>
+      <stop offset="55%" stop-color="#4A3428"/>
+      <stop offset="100%" stop-color="#1E1715"/>
+    </linearGradient>
+    <radialGradient id="lamp" cx="28%" cy="24%" r="58%">
+      <stop offset="0%" stop-color="#FFD89B" stop-opacity="0.62"/>
+      <stop offset="48%" stop-color="#D97B3A" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1E1715" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#7A4C2C"/>
+      <stop offset="40%" stop-color="#5C361E"/>
+      <stop offset="100%" stop-color="#331D10"/>
+    </linearGradient>
+    <linearGradient id="plinth" x1="0" y1="0" x2="1" y2="0.8">
+      <stop offset="0%" stop-color="#C98A54"/>
+      <stop offset="50%" stop-color="#9A6032"/>
+      <stop offset="100%" stop-color="#6B3D1D"/>
+    </linearGradient>
+    <radialGradient id="vinyl" cx="42%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#3A3533"/>
+      <stop offset="40%" stop-color="#181615"/>
+      <stop offset="100%" stop-color="#0B0A0A"/>
+    </radialGradient>
+    <filter id="blur" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.72" numOctaves="2" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.055"/></feComponentTransfer>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="675" fill="url(#wall)"/>
+  <rect width="1200" height="675" fill="url(#lamp)"/>
+
+  <!-- Soft window glow streaks on back wall -->
+  <g opacity="0.16" filter="url(#blur)">
+    <rect x="820" y="0" width="130" height="470" fill="#FFE0A6" transform="skewX(-12)"/>
+    <rect x="980" y="0" width="75" height="470" fill="#F2B36B" transform="skewX(-12)"/>
+  </g>
+
+  <!-- Hanging warm soundwaves motif on wall -->
+  <g fill="none" stroke="#F6C88B" stroke-opacity="0.14" stroke-width="2">
+    <path d="M90 190 Q260 110 430 190 T770 190 T1110 190"/>
+    <path d="M90 218 Q260 138 430 218 T770 218 T1110 218"/>
+    <path d="M90 246 Q260 166 430 246 T770 246 T1110 246"/>
+  </g>
+
+  <!-- Shelf shadow + desk -->
+  <rect x="0" y="455" width="1200" height="220" fill="url(#wood)"/>
+  <line x1="0" y1="455" x2="1200" y2="455" stroke="#A66D42" stroke-opacity="0.45" stroke-width="3"/>
+
+  <!-- Soft shadow beneath turntable -->
+  <ellipse cx="520" cy="540" rx="345" ry="52" fill="#120905" opacity="0.6"/>
+
+  <!-- Turntable plinth (perspective isometric block) -->
+  <path d="M210 385 L805 385 L855 510 L185 510 Z" fill="url(#plinth)"/>
+  <path d="M185 510 L855 510 L855 544 L185 544 Z" fill="#4A2713"/>
+  <path d="M210 385 L805 385 L855 510 L185 510 Z" fill="#000" opacity="0.06"/>
+
+  <!-- Platter & Vinyl Record -->
+  <ellipse cx="475" cy="443" rx="225" ry="88" fill="#4E4A47"/>
+  <ellipse cx="475" cy="436" rx="216" ry="84" fill="url(#vinyl)"/>
+  <!-- Grooves -->
+  <g fill="none" stroke="#FFFFFF" stroke-opacity="0.075" stroke-width="1.4">
+    <ellipse cx="475" cy="436" rx="198" ry="77"/>
+    <ellipse cx="475" cy="436" rx="176" ry="68"/>
+    <ellipse cx="475" cy="436" rx="154" ry="59"/>
+    <ellipse cx="475" cy="436" rx="132" ry="50"/>
+    <ellipse cx="475" cy="436" rx="110" ry="41"/>
+    <ellipse cx="475" cy="436" rx="88" ry="33"/>
+  </g>
+  <!-- Sheen highlight arcs -->
+  <path d="M315 408 A185 70 0 0 1 460 362" fill="none" stroke="#FFE9C8" stroke-opacity="0.16" stroke-width="18" stroke-linecap="round"/>
+  <path d="M510 506 A185 70 0 0 0 645 462" fill="none" stroke="#FFD6A1" stroke-opacity="0.1" stroke-width="14" stroke-linecap="round"/>
+  <!-- Terracotta center label -->
+  <ellipse cx="475" cy="436" rx="64" ry="25" fill="#D94E2A"/>
+  <ellipse cx="475" cy="436" rx="48" ry="18" fill="none" stroke="#FCE5C8" stroke-opacity="0.45" stroke-width="1.5"/>
+  <ellipse cx="475" cy="436" rx="7" ry="3" fill="#EAE2D6"/>
+
+  <!-- Tonearm assembly -->
+  <ellipse cx="742" cy="404" rx="28" ry="12" fill="#2A2624"/>
+  <ellipse cx="742" cy="398" rx="20" ry="9" fill="#B8AEA4"/>
+  <path d="M742 396 L655 426 L615 443" fill="none" stroke="#D9CEC2" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="598" y="436" width="24" height="12" rx="3" fill="#292421" transform="rotate(-22 610 442)"/>
+
+  <!-- Knobs & warm power LED -->
+  <circle cx="775" cy="482" r="14" fill="#2A2624"/>
+  <circle cx="775" cy="482" r="10" fill="#BFA995"/>
+  <circle cx="814" cy="482" r="9" fill="#D94E2A"/>
+  <circle cx="728" cy="484" r="4.5" fill="#FFBE6B"/>
+  <circle cx="728" cy="484" r="12" fill="#FFBE6B" opacity="0.28"/>
+
+  <!-- Leaning vinyl sleeve on back-left -->
+  <g transform="translate(80, 175) rotate(-5)">
+    <rect width="230" height="235" rx="6" fill="#E8D8C3"/>
+    <rect x="0" y="118" width="230" height="117" rx="4" fill="#C94E2E"/>
+    <circle cx="115" cy="118" r="68" fill="#F2B86B" opacity="0.92"/>
+    <circle cx="115" cy="118" r="24" fill="#261E1B"/>
+  </g>
+
+  <!-- Vintage headphones resting right -->
+  <g transform="translate(915, 420)">
+    <ellipse cx="105" cy="96" rx="98" ry="26" fill="#120905" opacity="0.45"/>
+    <path d="M32 62 C32 -12 178 -12 178 62" fill="none" stroke="#E8DFD1" stroke-width="16" stroke-linecap="round"/>
+    <path d="M38 62 C38 -2 172 -2 172 62" fill="none" stroke="#C0B29F" stroke-width="5" stroke-linecap="round"/>
+    <ellipse cx="38" cy="74" rx="28" ry="38" fill="#EFE8DC" transform="rotate(-14 38 74)"/>
+    <ellipse cx="44" cy="76" rx="18" ry="28" fill="#3B2B23" transform="rotate(-14 44 76)"/>
+    <ellipse cx="172" cy="74" rx="28" ry="38" fill="#EFE8DC" transform="rotate(14 172 74)"/>
+    <ellipse cx="166" cy="76" rx="18" ry="28" fill="#3B2B23" transform="rotate(14 166 76)"/>
+  </g>
+
+  <!-- Warm mug on far right -->
+  <g transform="translate(995, 290)">
+    <ellipse cx="45" cy="175" rx="52" ry="12" fill="#120905" opacity="0.35"/>
+    <path d="M84 115 C118 112 118 156 82 154" fill="none" stroke="#E8DFD2" stroke-width="10"/>
+    <rect x="6" y="95" width="78" height="80" rx="12" fill="#EDE4D6"/>
+    <path d="M28 76 Q18 58 32 42" fill="none" stroke="#FFF4E3" stroke-opacity="0.35" stroke-width="4" stroke-linecap="round"/>
+    <path d="M52 72 Q62 52 46 34" fill="none" stroke="#FFF4E3" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round"/>
+  </g>
+
+  <!-- Subtle analog film grain overlay -->
+  <rect width="1200" height="675" filter="url(#grain)"/>
+</svg>
