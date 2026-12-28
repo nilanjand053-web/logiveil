@@ -116,6 +116,9 @@ function LogiveilApp() {
   const [toneFilter, setToneFilter] = useState('all');
   const [activeTag, setActiveTag] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
+  const [userResults, setUserResults] = useState([]);
+  const [searchingUsers, setSearchingUsers] = useState(false);
+  const [showMobileSearch, setShowMobileSearch] = useState(false);
   const [commCategory, setCommCategory] = useState('All');
 
   // Modals / overlays
@@ -216,6 +219,28 @@ function LogiveilApp() {
     const t = setTimeout(loadPosts, searchQuery ? 180 : 0);
     return () => clearTimeout(t);
   }, [loadPosts, searchQuery]);
+
+  // Live user search dropdown
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setUserResults([]);
+      setSearchingUsers(false);
+      return;
+    }
+    setSearchingUsers(true);
+    const t = setTimeout(async () => {
+      try {
+        const data = await api(`/api/users?q=${encodeURIComponent(q)}`);
+        setUserResults((data.users || []).slice(0, 6));
+      } catch {
+        setUserResults([]);
+      } finally {
+        setSearchingUsers(false);
+      }
+    }, 160);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
 
   useEffect(() => {
     if (view === 'community' && activeCommunitySlug) {
@@ -411,6 +436,14 @@ function LogiveilApp() {
           <button
             type="button"
             className="icon-btn"
+            onClick={() => setShowMobileSearch((v) => !v)}
+            aria-label="Search users and posts"
+          >
+            <Search size={18} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             style={{ position: 'relative' }}
             onClick={() => (user ? setView('notifications') : requireAuth())}
             aria-label="Notifications"
@@ -600,6 +633,57 @@ function LogiveilApp() {
 
       {/* Main Center Stream */}
       <main className={`main-stream ${view === 'messages' ? 'wide-mode' : ''}`}>
+        {showMobileSearch && (
+          <div className="mobile-search-panel">
+            <div className="search-box">
+              <Search size={16} />
+              <input
+                className="search-input"
+                placeholder="Search users (@username), posts, rooms…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                autoFocus
+              />
+              {searchQuery && (
+                <button type="button" className="search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+            {searchQuery.trim() && (
+              <div className="search-results-card" style={{ marginTop: 8 }}>
+                <div className="search-results-label">People</div>
+                {searchingUsers ? (
+                  <div className="search-results-empty">Searching users…</div>
+                ) : userResults.length === 0 ? (
+                  <div className="search-results-empty">No users match “{searchQuery.trim()}”</div>
+                ) : (
+                  userResults.map((u) => (
+                    <button
+                      key={u.id}
+                      type="button"
+                      className="search-user-row"
+                      onClick={() => {
+                        openProfile(u.username);
+                        setShowMobileSearch(false);
+                      }}
+                    >
+                      <Avatar user={u} size={34} />
+                      <div style={{ flex: 1, minWidth: 0, textAlign: 'left' }}>
+                        <div className="comm-nav-name" style={{ fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: 5 }}>
+                          {u.displayName}
+                          {u.role === 'owner' && <Crown size={11} style={{ color: 'var(--accent)' }} />}
+                        </div>
+                        <div className="comm-nav-sub">@{u.username}</div>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {announcement && view !== 'messages' && (
           <div className="announcement-bar">
             <Megaphone size={16} style={{ flexShrink: 0 }} />
@@ -992,18 +1076,72 @@ function LogiveilApp() {
       {/* Right Discover Sidebar (hidden on Messages split view) */}
       {view !== 'messages' && (
         <aside className="sidebar-right">
-          <div className="search-box">
-            <Search size={16} />
-            <input
-              className="search-input"
-              placeholder="Search posts, people, rooms…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <button type="button" className="search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
-                <X size={15} />
-              </button>
+          <div style={{ position: 'relative' }}>
+            <div className="search-box">
+              <Search size={16} />
+              <input
+                className="search-input"
+                placeholder="Search users (@username), posts…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Search users, posts, and communities"
+              />
+              {searchQuery && (
+                <button type="button" className="search-clear" onClick={() => setSearchQuery('')} aria-label="Clear search">
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+
+            {searchQuery.trim() && (
+              <div className="search-results-card search-dropdown">
+                <div className="search-results-label">People</div>
+                {searchingUsers ? (
+                  <div className="search-results-empty">Searching users…</div>
+                ) : userResults.length === 0 ? (
+                  <div className="search-results-empty">No users match “{searchQuery.trim()}”</div>
+                ) : (
+                  userResults.map((u) => (
+                    <div key={u.id} className="search-user-row">
+                      <button
+                        type="button"
+                        style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0, textAlign: 'left' }}
+                        onClick={() => {
+                          openProfile(u.username);
+                          setSearchQuery('');
+                        }}
+                      >
+                        <Avatar user={u} size={34} />
+                        <span style={{ minWidth: 0, flex: 1 }}>
+                          <span className="comm-nav-name" style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: '0.86rem' }}>
+                            {u.displayName}
+                            {u.role === 'owner' && <Crown size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                          </span>
+                          <span className="comm-nav-sub" style={{ display: 'block' }}>@{u.username}</span>
+                        </span>
+                      </button>
+                      {user && user.id !== u.id && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: '4px 10px', fontSize: '0.72rem', flexShrink: 0 }}
+                          onClick={async () => {
+                            try {
+                              const data = await api(`/api/users/${u.id}/follow`, { method: 'POST' });
+                              setUserResults((prev) => prev.map((x) => (x.id === u.id ? data.user : x)));
+                              showToast(data.user.isFollowing ? `Following @${u.username}` : `Unfollowed @${u.username}`);
+                            } catch (err) {
+                              showToast(err.message);
+                            }
+                          }}
+                        >
+                          {u.isFollowing ? 'Following' : 'Follow'}
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             )}
           </div>
 

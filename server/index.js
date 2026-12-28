@@ -566,7 +566,7 @@ app.get('/api/badges', requireAuth, wrap(async (req, res) => {
 // -------------------- USERS / FOLLOWS --------------------
 app.get('/api/users', wrap(async (req, res) => {
   const viewer = await getCurrentUser(req);
-  const q = String(req.query.q || '').trim().toLowerCase();
+  const q = String(req.query.q || '').trim().replace(/^@/, '').toLowerCase();
   let sql = `SELECT * FROM users WHERE 1=1`;
   const params = [];
   if (q) {
