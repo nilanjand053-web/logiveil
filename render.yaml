@@ -9,3 +9,13 @@ services:
         value: production
       - key: PORT
         value: 3456
+      - key: PUBLIC_URL
+        value: https://logiveil.onrender.com
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_BUCKET
+        value: logiveil-media

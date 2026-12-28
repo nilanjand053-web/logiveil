@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   db,
+  isPostgres,
   initSchema,
   hashPassword,
   verifyPassword,
@@ -14,14 +15,18 @@ import {
   extractHashtags,
   extractMentions,
   createNotification,
-  UPLOADS_DIR,
   SEED_MEDIA_DIR,
 } from './db.js';
+import {
+  UPLOADS_DIR,
+  isCloudStorage,
+  saveUploadedFile,
+  deleteUploadedUrl,
+  ensureStorageBucket,
+} from './storage.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, '..', 'dist');
-
-initSchema();
 
 const app = express();
 app.set('trust proxy', 1);
@@ -30,8 +35,19 @@ const SESSION_COOKIE = 'logiveil_session';
 
 app.use(express.json({ limit: '5mb' }));
 
+// Async wrapper so Express 4 catches rejected promises cleanly
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+const num = (v) => Number(v || 0);
+
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, name: 'Logiveil', time: Date.now() });
+  res.json({
+    ok: true,
+    name: 'Logiveil',
+    database: isPostgres ? 'postgresql' : 'sqlite',
+    mediaStorage: isCloudStorage ? 'supabase-storage' : 'local',
+    time: Date.now(),
+  });
 });
 
 function parseCookies(req) {
@@ -45,33 +61,31 @@ function parseCookies(req) {
   return out;
 }
 
-function getCurrentUser(req) {
+async function getCurrentUser(req) {
   const cookies = parseCookies(req);
   const auth = req.headers.authorization || '';
   const token = cookies[SESSION_COOKIE] || (auth.startsWith('Bearer ') ? auth.slice(7).trim() : '');
   if (!token) return null;
-  return (
-    db
-      .prepare(
-        `SELECT u.id, u.username, u.display_name, u.email, u.bio, u.location, u.website, u.avatar_color, u.avatar_url, u.banner_url, u.role, u.is_banned, u.created_at
-         FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token = ? AND s.expires_at > ? AND u.is_banned = 0`
-      )
-      .get(token, Date.now()) || null
+  const row = await db.get(
+    `SELECT u.id, u.username, u.display_name, u.email, u.bio, u.location, u.website, u.avatar_color, u.avatar_url, u.banner_url, u.role, u.is_banned, u.created_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token = ? AND s.expires_at > ? AND u.is_banned = 0`,
+    [token, Date.now()]
   );
+  return row || null;
 }
 
-function createSession(res, userId) {
+async function createSession(res, userId) {
   const token = crypto.randomBytes(24).toString('hex');
   const now = Date.now();
   const expires = now + 30 * 24 * 60 * 60 * 1000;
-  db.prepare(`INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`).run(
+  await db.run(`INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)`, [
     token,
     userId,
     now,
-    expires
-  );
+    expires,
+  ]);
   res.setHeader(
     'Set-Cookie',
     `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 60 * 60}`
@@ -79,32 +93,32 @@ function createSession(res, userId) {
   return token;
 }
 
-function requireAuth(req, res, next) {
-  const user = getCurrentUser(req);
+const requireAuth = wrap(async (req, res, next) => {
+  const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to continue.' });
   req.user = user;
   next();
-}
+});
 
-function requireStaff(req, res, next) {
-  const user = getCurrentUser(req);
+const requireStaff = wrap(async (req, res, next) => {
+  const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to continue.' });
   if (user.role !== 'owner' && user.role !== 'moderator') {
     return res.status(403).json({ error: 'Owner or moderator access required.' });
   }
   req.user = user;
   next();
-}
+});
 
-function requireOwner(req, res, next) {
-  const user = getCurrentUser(req);
+const requireOwner = wrap(async (req, res, next) => {
+  const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ error: 'Please sign in to continue.' });
   if (user.role !== 'owner') {
     return res.status(403).json({ error: 'Owner access required.' });
   }
   req.user = user;
   next();
-}
+});
 
 function sanitizeUser(u, extra = {}) {
   if (!u) return null;
@@ -119,8 +133,8 @@ function sanitizeUser(u, extra = {}) {
     avatarUrl: u.avatar_url || null,
     bannerUrl: u.banner_url || null,
     role: u.role || 'user',
-    isBanned: Boolean(u.is_banned),
-    createdAt: u.created_at,
+    isBanned: Boolean(num(u.is_banned)),
+    createdAt: num(u.created_at),
     ...extra,
   };
 }
@@ -135,23 +149,23 @@ function slugify(str) {
     .slice(0, 40);
 }
 
-function hydrateUsers(rows, viewerId) {
+async function hydrateUsers(rows, viewerId) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const ph = ids.map(() => '?').join(',');
-  const followers = db.prepare(`SELECT following_id as uid, COUNT(*) as cnt FROM follows WHERE following_id IN (${ph}) GROUP BY following_id`).all(...ids);
-  const following = db.prepare(`SELECT follower_id as uid, COUNT(*) as cnt FROM follows WHERE follower_id IN (${ph}) GROUP BY follower_id`).all(...ids);
-  const posts = db.prepare(`SELECT author_id as uid, COUNT(*) as cnt FROM posts WHERE author_id IN (${ph}) GROUP BY author_id`).all(...ids);
+  const followers = await db.all(`SELECT following_id as uid, COUNT(*) as cnt FROM follows WHERE following_id IN (${ph}) GROUP BY following_id`, ids);
+  const following = await db.all(`SELECT follower_id as uid, COUNT(*) as cnt FROM follows WHERE follower_id IN (${ph}) GROUP BY follower_id`, ids);
+  const posts = await db.all(`SELECT author_id as uid, COUNT(*) as cnt FROM posts WHERE author_id IN (${ph}) GROUP BY author_id`, ids);
   const viewerFollows = viewerId
-    ? db.prepare(`SELECT following_id FROM follows WHERE follower_id = ? AND following_id IN (${ph})`).all(viewerId, ...ids)
+    ? await db.all(`SELECT following_id FROM follows WHERE follower_id = ? AND following_id IN (${ph})`, [viewerId, ...ids])
     : [];
   const viewerBlocks = viewerId
-    ? db.prepare(`SELECT blocked_id FROM blocks WHERE blocker_id = ? AND blocked_id IN (${ph})`).all(viewerId, ...ids)
+    ? await db.all(`SELECT blocked_id FROM blocks WHERE blocker_id = ? AND blocked_id IN (${ph})`, [viewerId, ...ids])
     : [];
 
-  const flMap = new Map(followers.map((x) => [x.uid, x.cnt]));
-  const fgMap = new Map(following.map((x) => [x.uid, x.cnt]));
-  const pMap = new Map(posts.map((x) => [x.uid, x.cnt]));
+  const flMap = new Map(followers.map((x) => [x.uid, num(x.cnt)]));
+  const fgMap = new Map(following.map((x) => [x.uid, num(x.cnt)]));
+  const pMap = new Map(posts.map((x) => [x.uid, num(x.cnt)]));
   const vfSet = new Set(viewerFollows.map((x) => x.following_id));
   const vbSet = new Set(viewerBlocks.map((x) => x.blocked_id));
 
@@ -169,17 +183,8 @@ function hydrateUsers(rows, viewerId) {
 app.use('/media/seed', express.static(SEED_MEDIA_DIR, { maxAge: '1h' }));
 app.use('/media/uploads', express.static(UPLOADS_DIR, { maxAge: '1h' }));
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '').toLowerCase() || (file.mimetype.startsWith('audio/') ? '.webm' : '.png');
-    const safeExt = /^[a-z0-9.]{1,8}$/i.test(ext) ? ext : '.bin';
-    cb(null, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${safeExt}`);
-  },
-});
-
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: 8 },
   fileFilter: (_req, file, cb) => {
     if (!file.mimetype.startsWith('image/') && !file.mimetype.startsWith('audio/')) {
@@ -212,26 +217,26 @@ const BASE_POST_SELECT = `
   LEFT JOIN communities c ON c.id = p.community_id
 `;
 
-function hydratePosts(rows, viewerId, includeQuotes = true) {
+async function hydratePosts(rows, viewerId, includeQuotes = true) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const ph = ids.map(() => '?').join(',');
 
-  const mediaRows = db.prepare(`SELECT * FROM post_media WHERE post_id IN (${ph}) ORDER BY sort_order ASC`).all(...ids);
-  const rxRows = db.prepare(`SELECT post_id, reaction, COUNT(*) as cnt FROM post_reactions WHERE post_id IN (${ph}) GROUP BY post_id, reaction`).all(...ids);
-  const viewerRxRows = viewerId ? db.prepare(`SELECT post_id, reaction FROM post_reactions WHERE post_id IN (${ph}) AND user_id = ?`).all(...ids, viewerId) : [];
-  const commentCounts = db.prepare(`SELECT post_id, COUNT(*) as cnt FROM comments WHERE post_id IN (${ph}) GROUP BY post_id`).all(...ids);
-  const bookmarkRows = viewerId ? db.prepare(`SELECT post_id FROM bookmarks WHERE post_id IN (${ph}) AND user_id = ?`).all(...ids, viewerId) : [];
-  const pollOpts = db.prepare(`SELECT * FROM poll_options WHERE post_id IN (${ph}) ORDER BY sort_order ASC`).all(...ids);
-  const pollVotes = db.prepare(`SELECT post_id, option_id, COUNT(*) as cnt FROM poll_votes WHERE post_id IN (${ph}) GROUP BY post_id, option_id`).all(...ids);
-  const viewerPollVotes = viewerId ? db.prepare(`SELECT post_id, option_id FROM poll_votes WHERE post_id IN (${ph}) AND user_id = ?`).all(...ids, viewerId) : [];
+  const mediaRows = await db.all(`SELECT * FROM post_media WHERE post_id IN (${ph}) ORDER BY sort_order ASC`, ids);
+  const rxRows = await db.all(`SELECT post_id, reaction, COUNT(*) as cnt FROM post_reactions WHERE post_id IN (${ph}) GROUP BY post_id, reaction`, ids);
+  const viewerRxRows = viewerId ? await db.all(`SELECT post_id, reaction FROM post_reactions WHERE post_id IN (${ph}) AND user_id = ?`, [...ids, viewerId]) : [];
+  const commentCounts = await db.all(`SELECT post_id, COUNT(*) as cnt FROM comments WHERE post_id IN (${ph}) GROUP BY post_id`, ids);
+  const bookmarkRows = viewerId ? await db.all(`SELECT post_id FROM bookmarks WHERE post_id IN (${ph}) AND user_id = ?`, [...ids, viewerId]) : [];
+  const pollOpts = await db.all(`SELECT * FROM poll_options WHERE post_id IN (${ph}) ORDER BY sort_order ASC`, ids);
+  const pollVotes = await db.all(`SELECT post_id, option_id, COUNT(*) as cnt FROM poll_votes WHERE post_id IN (${ph}) GROUP BY post_id, option_id`, ids);
+  const viewerPollVotes = viewerId ? await db.all(`SELECT post_id, option_id FROM poll_votes WHERE post_id IN (${ph}) AND user_id = ?`, [...ids, viewerId]) : [];
 
   const quoteIds = includeQuotes ? [...new Set(rows.map((r) => r.quote_post_id).filter(Boolean))] : [];
   const quoteMap = new Map();
   if (quoteIds.length) {
     const qph = quoteIds.map(() => '?').join(',');
-    const qRows = db.prepare(`${BASE_POST_SELECT} WHERE p.id IN (${qph})`).all(...quoteIds);
-    for (const qp of hydratePosts(qRows, viewerId, false)) {
+    const qRows = await db.all(`${BASE_POST_SELECT} WHERE p.id IN (${qph})`, quoteIds);
+    for (const qp of await hydratePosts(qRows, viewerId, false)) {
       quoteMap.set(qp.id, qp);
     }
   }
@@ -242,25 +247,25 @@ function hydratePosts(rows, viewerId, includeQuotes = true) {
     let waveform = [];
     try { waveform = JSON.parse(m.waveform_json || '[]'); } catch {}
     mediaMap.get(m.post_id).push({
-      id: m.id, kind: m.kind, url: m.url, filename: m.filename, mimeType: m.mime_type, durationSec: m.duration_sec || 0, waveform,
+      id: m.id, kind: m.kind, url: m.url, filename: m.filename, mimeType: m.mime_type, durationSec: num(m.duration_sec), waveform,
     });
   }
 
   const rxMap = new Map();
   for (const r of rxRows) {
     if (!rxMap.has(r.post_id)) rxMap.set(r.post_id, {});
-    rxMap.get(r.post_id)[r.reaction] = r.cnt;
+    rxMap.get(r.post_id)[r.reaction] = num(r.cnt);
   }
   const viewerRxMap = new Map();
   for (const r of viewerRxRows) {
     if (!viewerRxMap.has(r.post_id)) viewerRxMap.set(r.post_id, []);
     viewerRxMap.get(r.post_id).push(r.reaction);
   }
-  const cmCountMap = new Map(commentCounts.map((c) => [c.post_id, c.cnt]));
+  const cmCountMap = new Map(commentCounts.map((c) => [c.post_id, num(c.cnt)]));
   const bmSet = new Set(bookmarkRows.map((b) => b.post_id));
 
   const pollMap = new Map();
-  const voteCountMap = new Map(pollVotes.map((v) => [`${v.post_id}:${v.option_id}`, v.cnt]));
+  const voteCountMap = new Map(pollVotes.map((v) => [`${v.post_id}:${v.option_id}`, num(v.cnt)]));
   const viewerVoteMap = new Map(viewerPollVotes.map((v) => [v.post_id, v.option_id]));
   for (const opt of pollOpts) {
     if (!pollMap.has(opt.post_id)) pollMap.set(opt.post_id, []);
@@ -278,8 +283,8 @@ function hydratePosts(rows, viewerId, includeQuotes = true) {
       title: r.title || '',
       body: r.body,
       spoilerNote: r.spoiler_note || '',
-      editedAt: r.edited_at || null,
-      createdAt: r.created_at,
+      editedAt: r.edited_at ? num(r.edited_at) : null,
+      createdAt: num(r.created_at),
       author: {
         id: r.author_id,
         username: r.author_username,
@@ -289,13 +294,7 @@ function hydratePosts(rows, viewerId, includeQuotes = true) {
         role: r.author_role || 'user',
       },
       community: r.community_id
-        ? {
-            id: r.community_id,
-            slug: r.community_slug,
-            name: r.community_name,
-            color: r.community_color,
-            icon: r.community_icon,
-          }
+        ? { id: r.community_id, slug: r.community_slug, name: r.community_name, color: r.community_color, icon: r.community_icon }
         : null,
       media: mediaMap.get(r.id) || [],
       reactions: rxMap.get(r.id) || {},
@@ -310,91 +309,72 @@ function hydratePosts(rows, viewerId, includeQuotes = true) {
   });
 }
 
-function hydrateCommunities(rows, viewerId) {
+async function hydrateCommunities(rows, viewerId) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const ph = ids.map(() => '?').join(',');
-  const memberCounts = db.prepare(`SELECT community_id, COUNT(*) as cnt FROM community_members WHERE community_id IN (${ph}) GROUP BY community_id`).all(...ids);
-  const postCounts = db.prepare(`SELECT community_id, COUNT(*) as cnt FROM posts WHERE community_id IN (${ph}) GROUP BY community_id`).all(...ids);
-  const joinedRows = viewerId ? db.prepare(`SELECT community_id FROM community_members WHERE community_id IN (${ph}) AND user_id = ?`).all(...ids, viewerId) : [];
+  const memberCounts = await db.all(`SELECT community_id, COUNT(*) as cnt FROM community_members WHERE community_id IN (${ph}) GROUP BY community_id`, ids);
+  const postCounts = await db.all(`SELECT community_id, COUNT(*) as cnt FROM posts WHERE community_id IN (${ph}) GROUP BY community_id`, ids);
+  const joinedRows = viewerId ? await db.all(`SELECT community_id FROM community_members WHERE community_id IN (${ph}) AND user_id = ?`, [...ids, viewerId]) : [];
 
-  const mMap = new Map(memberCounts.map((m) => [m.community_id, m.cnt]));
-  const pMap = new Map(postCounts.map((p) => [p.community_id, p.cnt]));
+  const mMap = new Map(memberCounts.map((m) => [m.community_id, num(m.cnt)]));
+  const pMap = new Map(postCounts.map((p) => [p.community_id, num(p.cnt)]));
   const jSet = new Set(joinedRows.map((j) => j.community_id));
 
   return rows.map((c) => {
     let rules = [];
     try { rules = JSON.parse(c.rules_json || '[]'); } catch {}
     return {
-      id: c.id,
-      slug: c.slug,
-      name: c.name,
-      tagline: c.tagline,
-      description: c.description || '',
-      category: c.category,
-      color: c.color,
-      icon: c.icon,
-      bannerUrl: c.banner_url || null,
-      rules,
-      creatorId: c.creator_id,
-      createdAt: c.created_at,
-      memberCount: mMap.get(c.id) || 0,
-      postCount: pMap.get(c.id) || 0,
-      joined: jSet.has(c.id),
+      id: c.id, slug: c.slug, name: c.name, tagline: c.tagline, description: c.description || '',
+      category: c.category, color: c.color, icon: c.icon, bannerUrl: c.banner_url || null,
+      rules, creatorId: c.creator_id, createdAt: num(c.created_at),
+      memberCount: mMap.get(c.id) || 0, postCount: pMap.get(c.id) || 0, joined: jSet.has(c.id),
     };
   });
 }
 
-function hydrateConversations(rows, viewerId) {
+async function hydrateConversations(rows, viewerId) {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const ph = ids.map(() => '?').join(',');
-
-  const members = db
-    .prepare(
-      `SELECT cm.conversation_id, cm.role, cm.last_read_at, u.id, u.username, u.display_name, u.avatar_color, u.avatar_url, u.bio, u.created_at
-       FROM conversation_members cm
-       JOIN users u ON u.id = cm.user_id
-       WHERE cm.conversation_id IN (${ph})`
-    )
-    .all(...ids);
+  const members = await db.all(
+    `SELECT cm.conversation_id, cm.role, cm.last_read_at, u.id, u.username, u.display_name, u.avatar_color, u.avatar_url
+     FROM conversation_members cm
+     JOIN users u ON u.id = cm.user_id
+     WHERE cm.conversation_id IN (${ph})`,
+    ids
+  );
 
   const memberMap = new Map();
   for (const m of members) {
     if (!memberMap.has(m.conversation_id)) memberMap.set(m.conversation_id, []);
     memberMap.get(m.conversation_id).push({
-      id: m.id,
-      username: m.username,
-      displayName: m.display_name,
-      avatarColor: m.avatar_color,
-      avatarUrl: m.avatar_url || null,
-      role: m.role,
-      lastReadAt: m.last_read_at || 0,
+      id: m.id, username: m.username, displayName: m.display_name,
+      avatarColor: m.avatar_color, avatarUrl: m.avatar_url || null,
+      role: m.role, lastReadAt: num(m.last_read_at),
     });
   }
 
-  return rows.map((c) => {
+  const out = [];
+  for (const c of rows) {
     const mList = memberMap.get(c.id) || [];
     const viewerMember = mList.find((m) => m.id === viewerId);
     const other = c.kind === 'dm' ? mList.find((m) => m.id !== viewerId) || mList[0] || null : null;
-    const lastMsg = db
-      .prepare(
-        `SELECT m.*, u.display_name as sender_name, u.username as sender_username
-         FROM messages m JOIN users u ON u.id = m.sender_id
-         WHERE m.conversation_id = ?
-         ORDER BY m.created_at DESC LIMIT 1`
-      )
-      .get(c.id);
-    const unreadCount = viewerMember
-      ? db
-          .prepare(
-            `SELECT COUNT(*) as cnt FROM messages
-             WHERE conversation_id = ? AND sender_id != ? AND created_at > ?`
-          )
-          .get(c.id, viewerId, viewerMember.lastReadAt || 0).cnt
-      : 0;
+    const lastMsg = await db.get(
+      `SELECT m.*, u.display_name as sender_name
+       FROM messages m JOIN users u ON u.id = m.sender_id
+       WHERE m.conversation_id = ?
+       ORDER BY m.created_at DESC LIMIT 1`,
+      [c.id]
+    );
+    const unreadRow = viewerMember
+      ? await db.get(
+          `SELECT COUNT(*) as cnt FROM messages WHERE conversation_id = ? AND sender_id != ? AND created_at > ?`,
+          [c.id, viewerId, viewerMember.lastReadAt || 0]
+        )
+      : { cnt: 0 };
 
-    return {
+    out.push({
       id: c.id,
       kind: c.kind,
       name: c.kind === 'dm' ? other?.displayName || 'Direct Message' : c.name,
@@ -402,15 +382,15 @@ function hydrateConversations(rows, viewerId) {
       icon: c.icon || '👥',
       color: c.color || '#7C3AED',
       avatarUrl: c.kind === 'dm' ? other?.avatarUrl || null : c.avatar_url || null,
-      isPublic: Boolean(c.is_public),
+      isPublic: Boolean(num(c.is_public)),
       inviteCode: viewerMember ? c.invite_code : null,
       ownerId: c.owner_id,
-      createdAt: c.created_at,
+      createdAt: num(c.created_at),
       members: mList,
       memberCount: mList.length,
       joined: Boolean(viewerMember),
       otherUser: other,
-      unreadCount,
+      unreadCount: num(unreadRow?.cnt),
       lastMessage: lastMsg
         ? {
             id: lastMsg.id,
@@ -419,19 +399,19 @@ function hydrateConversations(rows, viewerId) {
             hasAudio: Boolean(lastMsg.audio_url),
             senderId: lastMsg.sender_id,
             senderName: lastMsg.sender_name,
-            createdAt: lastMsg.created_at,
+            createdAt: num(lastMsg.created_at),
           }
         : null,
-    };
-  });
+    });
+  }
+  return out;
 }
 
-function handleMentions(text, actor, entityType, entityId, label) {
-  const handles = extractMentions(text);
-  for (const h of handles) {
-    const target = db.prepare(`SELECT id FROM users WHERE lower(username) = lower(?)`).get(h);
+async function handleMentions(text, actor, entityType, entityId, label) {
+  for (const h of extractMentions(text)) {
+    const target = await db.get(`SELECT id FROM users WHERE lower(username) = lower(?)`, [h]);
     if (target && target.id !== actor.id) {
-      createNotification({
+      await createNotification({
         userId: target.id,
         actorId: actor.id,
         type: 'mention',
@@ -444,14 +424,13 @@ function handleMentions(text, actor, entityType, entityId, label) {
 }
 
 // -------------------- AUTH --------------------
-app.get('/api/auth/me', (req, res) => {
-  const user = getCurrentUser(req);
+app.get('/api/auth/me', wrap(async (req, res) => {
+  const user = await getCurrentUser(req);
   if (!user) return res.json({ user: null });
-  const hydrated = hydrateUsers([user], user.id)[0];
-  res.json({ user: hydrated });
-});
+  res.json({ user: (await hydrateUsers([user], user.id))[0] });
+}));
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', wrap(async (req, res) => {
   const username = String(req.body.username || '')
     .toLowerCase()
     .trim()
@@ -473,52 +452,51 @@ app.post('/api/auth/register', (req, res) => {
   if (!displayName) return res.status(400).json({ error: 'Display name is required.' });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
 
-  const existing = db.prepare(`SELECT id FROM users WHERE lower(username) = lower(?)`).get(username);
+  const existing = await db.get(`SELECT id FROM users WHERE lower(username) = lower(?)`, [username]);
   if (existing) return res.status(409).json({ error: 'That username is already taken.' });
 
   const id = generateId('u_');
   const now = Date.now();
-  const existingUserCount = db.prepare(`SELECT COUNT(*) as cnt FROM users`).get().cnt;
-  const role = existingUserCount === 0 ? 'owner' : 'user';
-  db.prepare(
+  const countRow = await db.get(`SELECT COUNT(*) as cnt FROM users`);
+  const role = num(countRow?.cnt) === 0 ? 'owner' : 'user';
+  await db.run(
     `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, role, is_banned, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(id, username, displayName, email, hashPassword(password), bio, avatarColor, role, now);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    [id, username, displayName, email, hashPassword(password), bio, avatarColor, role, now]
+  );
 
-  const created = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id);
-  createSession(res, id);
-  res.status(201).json({ user: hydrateUsers([created], id)[0] });
-});
+  const created = await db.get(`SELECT * FROM users WHERE id = ?`, [id]);
+  await createSession(res, id);
+  res.status(201).json({ user: (await hydrateUsers([created], id))[0] });
+}));
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', wrap(async (req, res) => {
   const login = String(req.body.username || '').trim().replace(/^@/, '');
   const password = String(req.body.password || '');
-  const user = db.prepare(`SELECT * FROM users WHERE lower(username) = lower(?) OR (email != '' AND lower(email) = lower(?))`).get(login, login);
+  const user = await db.get(
+    `SELECT * FROM users WHERE lower(username) = lower(?) OR (email != '' AND lower(email) = lower(?))`,
+    [login, login]
+  );
   if (!user || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: 'Invalid username or password.' });
   }
-  if (user.is_banned) {
-    return res.status(403).json({ error: 'This account has been suspended.' });
-  }
-  createSession(res, user.id);
-  res.json({ user: hydrateUsers([user], user.id)[0] });
-});
+  if (num(user.is_banned)) return res.status(403).json({ error: 'This account has been suspended.' });
+  await createSession(res, user.id);
+  res.json({ user: (await hydrateUsers([user], user.id))[0] });
+}));
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', wrap(async (req, res) => {
   const cookies = parseCookies(req);
-  if (cookies[SESSION_COOKIE]) db.prepare(`DELETE FROM sessions WHERE token = ?`).run(cookies[SESSION_COOKIE]);
+  if (cookies[SESSION_COOKIE]) await db.run(`DELETE FROM sessions WHERE token = ?`, [cookies[SESSION_COOKIE]]);
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
   res.json({ ok: true });
-});
+}));
 
 app.patch(
   '/api/auth/profile',
   requireAuth,
-  upload.fields([
-    { name: 'avatar', maxCount: 1 },
-    { name: 'banner', maxCount: 1 },
-  ]),
-  (req, res) => {
+  upload.fields([{ name: 'avatar', maxCount: 1 }, { name: 'banner', maxCount: 1 }]),
+  wrap(async (req, res) => {
     const displayName = String(req.body.displayName ?? req.user.display_name).trim().slice(0, 48);
     const bio = String(req.body.bio ?? req.user.bio).trim().slice(0, 240);
     const location = String(req.body.location ?? req.user.location).trim().slice(0, 60);
@@ -526,68 +504,68 @@ app.patch(
     const avatarColor = /^#[0-9A-Fa-f]{6}$/.test(req.body.avatarColor || '')
       ? req.body.avatarColor
       : req.user.avatar_color;
-    const avatarUrl = req.files?.avatar?.[0]
-      ? `/media/uploads/${req.files.avatar[0].filename}`
-      : req.body.removeAvatar === '1'
-        ? null
-        : req.user.avatar_url;
-    const bannerUrl = req.files?.banner?.[0]
-      ? `/media/uploads/${req.files.banner[0].filename}`
-      : req.body.removeBanner === '1'
-        ? null
-        : req.user.banner_url;
 
-    db.prepare(
+    let avatarUrl = req.body.removeAvatar === '1' ? null : req.user.avatar_url;
+    if (req.files?.avatar?.[0]) {
+      const saved = await saveUploadedFile(req.files.avatar[0]);
+      avatarUrl = saved.url;
+    }
+    let bannerUrl = req.body.removeBanner === '1' ? null : req.user.banner_url;
+    if (req.files?.banner?.[0]) {
+      const saved = await saveUploadedFile(req.files.banner[0]);
+      bannerUrl = saved.url;
+    }
+
+    await db.run(
       `UPDATE users SET display_name = ?, bio = ?, location = ?, website = ?, avatar_color = ?, avatar_url = ?, banner_url = ?
-       WHERE id = ?`
-    ).run(displayName || req.user.display_name, bio, location, website, avatarColor, avatarUrl, bannerUrl, req.user.id);
-
-    const updated = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.user.id);
-    res.json({ user: hydrateUsers([updated], req.user.id)[0] });
-  }
+       WHERE id = ?`,
+      [displayName || req.user.display_name, bio, location, website, avatarColor, avatarUrl, bannerUrl, req.user.id]
+    );
+    const updated = await db.get(`SELECT * FROM users WHERE id = ?`, [req.user.id]);
+    res.json({ user: (await hydrateUsers([updated], req.user.id))[0] });
+  })
 );
 
-app.post('/api/auth/password', requireAuth, (req, res) => {
+app.post('/api/auth/password', requireAuth, wrap(async (req, res) => {
   const current = String(req.body.currentPassword || '');
   const next = String(req.body.newPassword || '');
   if (next.length < 6) return res.status(400).json({ error: 'New password must be at least 6 characters.' });
-  const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.user.id);
-  if (!verifyPassword(current, row.password_hash)) {
-    return res.status(401).json({ error: 'Current password is incorrect.' });
-  }
-  db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(next), req.user.id);
+  const row = await db.get(`SELECT password_hash FROM users WHERE id = ?`, [req.user.id]);
+  if (!verifyPassword(current, row.password_hash)) return res.status(401).json({ error: 'Current password is incorrect.' });
+  await db.run(`UPDATE users SET password_hash = ? WHERE id = ?`, [hashPassword(next), req.user.id]);
   res.json({ ok: true });
-});
+}));
 
-// Required for Google Play Store User Account Deletion policy
-app.delete('/api/auth/account', requireAuth, (req, res) => {
+app.delete('/api/auth/account', requireAuth, wrap(async (req, res) => {
   const password = String(req.body.password || '');
-  const row = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(req.user.id);
+  const row = await db.get(`SELECT password_hash FROM users WHERE id = ?`, [req.user.id]);
   if (!verifyPassword(password, row.password_hash)) {
     return res.status(401).json({ error: 'Password is incorrect. Account was not deleted.' });
   }
-  db.prepare(`DELETE FROM users WHERE id = ?`).run(req.user.id);
+  await db.run(`DELETE FROM users WHERE id = ?`, [req.user.id]);
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
   res.json({ ok: true });
-});
+}));
 
-// -------------------- BADGES (unread DMs + notifications) --------------------
-app.get('/api/badges', requireAuth, (req, res) => {
-  const unreadNotifs = db.prepare(`SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0`).get(req.user.id).cnt;
-  const unreadMessages = db
-    .prepare(
-      `SELECT COUNT(*) as cnt
-       FROM messages m
-       JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
-       WHERE m.sender_id != ? AND m.created_at > cm.last_read_at`
-    )
-    .get(req.user.id, req.user.id).cnt;
+// -------------------- BADGES --------------------
+app.get('/api/badges', requireAuth, wrap(async (req, res) => {
+  const unreadNotifs = num((await db.get(`SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0`, [req.user.id]))?.cnt);
+  const unreadMessages = num(
+    (
+      await db.get(
+        `SELECT COUNT(*) as cnt FROM messages m
+         JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = ?
+         WHERE m.sender_id != ? AND m.created_at > cm.last_read_at`,
+        [req.user.id, req.user.id]
+      )
+    )?.cnt
+  );
   res.json({ unreadNotifs, unreadMessages });
-});
+}));
 
-// -------------------- USERS / PEOPLE / FOLLOWS --------------------
-app.get('/api/users', (req, res) => {
-  const viewer = getCurrentUser(req);
+// -------------------- USERS / FOLLOWS --------------------
+app.get('/api/users', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
   const q = String(req.query.q || '').trim().toLowerCase();
   let sql = `SELECT * FROM users WHERE 1=1`;
   const params = [];
@@ -596,130 +574,95 @@ app.get('/api/users', (req, res) => {
     params.push(`%${q}%`, `%${q}%`, `%${q}%`);
   }
   sql += ` ORDER BY created_at DESC LIMIT 60`;
-  const rows = db.prepare(sql).all(...params);
-  res.json({ users: hydrateUsers(rows, viewer?.id || null) });
-});
+  res.json({ users: await hydrateUsers(await db.all(sql, params), viewer?.id || null) });
+}));
 
-app.get('/api/users/:username', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const row = db
-    .prepare(`SELECT * FROM users WHERE lower(username) = lower(?) OR id = ?`)
-    .get(req.params.username, req.params.username);
+app.get('/api/users/:username', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const row = await db.get(`SELECT * FROM users WHERE lower(username) = lower(?) OR id = ?`, [req.params.username, req.params.username]);
   if (!row) return res.status(404).json({ error: 'User not found.' });
-  const profile = hydrateUsers([row], viewer?.id || null)[0];
-  res.json({ user: profile });
-});
+  res.json({ user: (await hydrateUsers([row], viewer?.id || null))[0] });
+}));
 
-app.post('/api/users/:id/follow', requireAuth, (req, res) => {
-  const target = db.prepare(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`).get(req.params.id, req.params.id);
+app.post('/api/users/:id/follow', requireAuth, wrap(async (req, res) => {
+  const target = await db.get(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`, [req.params.id, req.params.id]);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot follow yourself.' });
-
-  const exists = db.prepare(`SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?`).get(req.user.id, target.id);
+  const exists = await db.get(`SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?`, [req.user.id, target.id]);
   if (exists) {
-    db.prepare(`DELETE FROM follows WHERE follower_id = ? AND following_id = ?`).run(req.user.id, target.id);
+    await db.run(`DELETE FROM follows WHERE follower_id = ? AND following_id = ?`, [req.user.id, target.id]);
   } else {
-    db.prepare(`INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)`).run(req.user.id, target.id, Date.now());
-    createNotification({
-      userId: target.id,
-      actorId: req.user.id,
-      type: 'follow',
-      entityType: 'user',
-      entityId: req.user.username,
-      message: `${req.user.display_name} started following you`,
+    await db.run(`INSERT INTO follows (follower_id, following_id, created_at) VALUES (?, ?, ?)`, [req.user.id, target.id, Date.now()]);
+    await createNotification({
+      userId: target.id, actorId: req.user.id, type: 'follow', entityType: 'user',
+      entityId: req.user.username, message: `${req.user.display_name} started following you`,
     });
   }
-  res.json({ user: hydrateUsers([target], req.user.id)[0] });
-});
+  res.json({ user: (await hydrateUsers([target], req.user.id))[0] });
+}));
 
-app.get('/api/users/:id/followers', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const rows = db
-    .prepare(`SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id WHERE f.following_id = ? ORDER BY f.created_at DESC`)
-    .all(req.params.id);
-  res.json({ users: hydrateUsers(rows, viewer?.id || null) });
-});
+app.get('/api/users/:id/followers', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const rows = await db.all(`SELECT u.* FROM follows f JOIN users u ON u.id = f.follower_id WHERE f.following_id = ? ORDER BY f.created_at DESC`, [req.params.id]);
+  res.json({ users: await hydrateUsers(rows, viewer?.id || null) });
+}));
 
-app.get('/api/users/:id/following', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const rows = db
-    .prepare(`SELECT u.* FROM follows f JOIN users u ON u.id = f.following_id WHERE f.follower_id = ? ORDER BY f.created_at DESC`)
-    .all(req.params.id);
-  res.json({ users: hydrateUsers(rows, viewer?.id || null) });
-});
+app.get('/api/users/:id/following', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const rows = await db.all(`SELECT u.* FROM follows f JOIN users u ON u.id = f.following_id WHERE f.follower_id = ? ORDER BY f.created_at DESC`, [req.params.id]);
+  res.json({ users: await hydrateUsers(rows, viewer?.id || null) });
+}));
 
 // -------------------- NOTIFICATIONS --------------------
-app.get('/api/notifications', requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT n.*, u.username as actor_username, u.display_name as actor_display_name, u.avatar_color as actor_avatar_color, u.avatar_url as actor_avatar_url
-       FROM notifications n
-       LEFT JOIN users u ON u.id = n.actor_id
-       WHERE n.user_id = ?
-       ORDER BY n.created_at DESC
-       LIMIT 80`
-    )
-    .all(req.user.id);
-
+app.get('/api/notifications', requireAuth, wrap(async (req, res) => {
+  const rows = await db.all(
+    `SELECT n.*, u.username as actor_username, u.display_name as actor_display_name, u.avatar_color as actor_avatar_color, u.avatar_url as actor_avatar_url
+     FROM notifications n LEFT JOIN users u ON u.id = n.actor_id
+     WHERE n.user_id = ? ORDER BY n.created_at DESC LIMIT 80`,
+    [req.user.id]
+  );
   res.json({
     notifications: rows.map((n) => ({
-      id: n.id,
-      type: n.type,
-      entityType: n.entity_type,
-      entityId: n.entity_id,
-      message: n.message,
-      isRead: Boolean(n.is_read),
-      createdAt: n.created_at,
+      id: n.id, type: n.type, entityType: n.entity_type, entityId: n.entity_id,
+      message: n.message, isRead: Boolean(num(n.is_read)), createdAt: num(n.created_at),
       actor: n.actor_id
-        ? {
-            id: n.actor_id,
-            username: n.actor_username,
-            displayName: n.actor_display_name,
-            avatarColor: n.actor_avatar_color,
-            avatarUrl: n.actor_avatar_url || null,
-          }
+        ? { id: n.actor_id, username: n.actor_username, displayName: n.actor_display_name, avatarColor: n.actor_avatar_color, avatarUrl: n.actor_avatar_url || null }
         : null,
     })),
   });
-});
+}));
 
-app.post('/api/notifications/read-all', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user.id);
+app.post('/api/notifications/read-all', requireAuth, wrap(async (req, res) => {
+  await db.run(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`, [req.user.id]);
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/notifications/:id/read', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(req.params.id, req.user.id);
+app.post('/api/notifications/:id/read', requireAuth, wrap(async (req, res) => {
+  await db.run(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`, [req.params.id, req.user.id]);
   res.json({ ok: true });
-});
+}));
 
 // -------------------- COMMUNITIES --------------------
-app.get('/api/communities', (req, res) => {
-  const viewer = getCurrentUser(req);
+app.get('/api/communities', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
   const category = String(req.query.category || '').trim();
   const q = String(req.query.q || '').trim().toLowerCase();
   let sql = `SELECT * FROM communities WHERE 1=1`;
   const params = [];
-  if (category && category !== 'All') {
-    sql += ` AND category = ?`;
-    params.push(category);
-  }
-  if (q) {
-    sql += ` AND (lower(name) LIKE ? OR lower(tagline) LIKE ? OR lower(slug) LIKE ?)`;
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
-  }
+  if (category && category !== 'All') { sql += ` AND category = ?`; params.push(category); }
+  if (q) { sql += ` AND (lower(name) LIKE ? OR lower(tagline) LIKE ? OR lower(slug) LIKE ?)`; params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
   sql += ` ORDER BY created_at DESC`;
-  res.json({ communities: hydrateCommunities(db.prepare(sql).all(...params), viewer?.id || null) });
-});
+  res.json({ communities: await hydrateCommunities(await db.all(sql, params), viewer?.id || null) });
+}));
 
-app.get('/api/communities/:slug', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const row = db.prepare(`SELECT * FROM communities WHERE slug = ? OR id = ?`).get(req.params.slug, req.params.slug);
+app.get('/api/communities/:slug', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const row = await db.get(`SELECT * FROM communities WHERE slug = ? OR id = ?`, [req.params.slug, req.params.slug]);
   if (!row) return res.status(404).json({ error: 'Community not found.' });
-  res.json({ community: hydrateCommunities([row], viewer?.id || null)[0] });
-});
+  res.json({ community: (await hydrateCommunities([row], viewer?.id || null))[0] });
+}));
 
-app.post('/api/communities', requireAuth, upload.single('banner'), (req, res) => {
+app.post('/api/communities', requireAuth, upload.single('banner'), wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 48);
   const slug = slugify(req.body.slug || name) || `community-${Date.now()}`;
   const tagline = String(req.body.tagline || '').trim().slice(0, 140);
@@ -727,7 +670,6 @@ app.post('/api/communities', requireAuth, upload.single('banner'), (req, res) =>
   const category = String(req.body.category || 'Ideas & Debate').trim();
   const color = /^#[0-9A-Fa-f]{6}$/.test(req.body.color || '') ? req.body.color : '#7C3AED';
   const icon = String(req.body.icon || '💬').trim().slice(0, 8);
-
   let rules = [];
   if (req.body.rules) {
     try {
@@ -737,83 +679,51 @@ app.post('/api/communities', requireAuth, upload.single('banner'), (req, res) =>
       rules = String(req.body.rules).split('\n').map((r) => r.trim()).filter(Boolean).slice(0, 8);
     }
   }
-
   if (!name || name.length < 3) return res.status(400).json({ error: 'Community name must be at least 3 characters.' });
   if (!tagline) return res.status(400).json({ error: 'Add a short tagline describing your community.' });
-  if (db.prepare(`SELECT id FROM communities WHERE slug = ?`).get(slug)) {
+  if (await db.get(`SELECT id FROM communities WHERE slug = ?`, [slug])) {
     return res.status(409).json({ error: `c/${slug} already exists. Try another name.` });
   }
-
   const id = generateId('c_');
   const now = Date.now();
-  const bannerUrl = req.file ? `/media/uploads/${req.file.filename}` : null;
-  db.prepare(
+  const bannerUrl = req.file ? (await saveUploadedFile(req.file)).url : null;
+  await db.run(
     `INSERT INTO communities (id, slug, name, tagline, description, category, color, icon, banner_url, rules_json, creator_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, slug, name, tagline, description, category, color, icon, bannerUrl, JSON.stringify(rules), req.user.id, now);
-  db.prepare(`INSERT OR IGNORE INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?)`).run(id, req.user.id, now);
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, slug, name, tagline, description, category, color, icon, bannerUrl, JSON.stringify(rules), req.user.id, now]
+  );
+  await db.run(`INSERT INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, [id, req.user.id, now]);
+  const created = await db.get(`SELECT * FROM communities WHERE id = ?`, [id]);
+  res.status(201).json({ community: (await hydrateCommunities([created], req.user.id))[0] });
+}));
 
-  res.status(201).json({ community: hydrateCommunities([db.prepare(`SELECT * FROM communities WHERE id = ?`).get(id)], req.user.id)[0] });
-});
-
-app.post('/api/communities/:id/join', requireAuth, (req, res) => {
-  const comm = db.prepare(`SELECT * FROM communities WHERE id = ? OR slug = ?`).get(req.params.id, req.params.id);
+app.post('/api/communities/:id/join', requireAuth, wrap(async (req, res) => {
+  const comm = await db.get(`SELECT * FROM communities WHERE id = ? OR slug = ?`, [req.params.id, req.params.id]);
   if (!comm) return res.status(404).json({ error: 'Community not found.' });
-  const existing = db.prepare(`SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?`).get(comm.id, req.user.id);
-  if (existing) {
-    db.prepare(`DELETE FROM community_members WHERE community_id = ? AND user_id = ?`).run(comm.id, req.user.id);
-  } else {
-    db.prepare(`INSERT INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?)`).run(comm.id, req.user.id, Date.now());
-  }
-  res.json({ community: hydrateCommunities([comm], req.user.id)[0] });
-});
+  const existing = await db.get(`SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?`, [comm.id, req.user.id]);
+  if (existing) await db.run(`DELETE FROM community_members WHERE community_id = ? AND user_id = ?`, [comm.id, req.user.id]);
+  else await db.run(`INSERT INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?)`, [comm.id, req.user.id, Date.now()]);
+  res.json({ community: (await hydrateCommunities([comm], req.user.id))[0] });
+}));
 
 // -------------------- POSTS --------------------
-app.get('/api/posts', (req, res) => {
-  const viewer = getCurrentUser(req);
+app.get('/api/posts', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
   const { feed = 'for-you', tone = 'all', community = '', q = '', author = '', tag = '', likedBy = '', mediaOnly = '' } = req.query;
-
   let sql = `${BASE_POST_SELECT} WHERE 1=1`;
   const params = [];
 
-  if (tone === 'audio-only') {
-    sql += ` AND (p.tone = 'audio' OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'audio'))`;
-  } else if (tone && tone !== 'all') {
-    sql += ` AND p.tone = ?`;
-    params.push(String(tone));
-  }
-
-  if (mediaOnly === '1') {
-    sql += ` AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id)`;
-  }
-
-  if (community) {
-    sql += ` AND (c.slug = ? OR c.id = ?)`;
-    params.push(String(community), String(community));
-  }
-
-  if (author) {
-    sql += ` AND (u.id = ? OR lower(u.username) = lower(?))`;
-    params.push(String(author), String(author));
-  }
-
-  if (likedBy) {
-    sql += ` AND EXISTS (SELECT 1 FROM post_reactions r WHERE r.post_id = p.id AND r.user_id = ?)`;
-    params.push(String(likedBy));
-  }
-
-  if (tag) {
-    sql += ` AND EXISTS (SELECT 1 FROM post_hashtags h WHERE h.post_id = p.id AND h.tag = ?)`;
-    params.push(String(tag).toLowerCase().replace(/^#/, ''));
-  }
+  if (tone === 'audio-only') sql += ` AND (p.tone = 'audio' OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'audio'))`;
+  else if (tone && tone !== 'all') { sql += ` AND p.tone = ?`; params.push(String(tone)); }
+  if (mediaOnly === '1') sql += ` AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id)`;
+  if (community) { sql += ` AND (c.slug = ? OR c.id = ?)`; params.push(String(community), String(community)); }
+  if (author) { sql += ` AND (u.id = ? OR lower(u.username) = lower(?))`; params.push(String(author), String(author)); }
+  if (likedBy) { sql += ` AND EXISTS (SELECT 1 FROM post_reactions r WHERE r.post_id = p.id AND r.user_id = ?)`; params.push(String(likedBy)); }
+  if (tag) { sql += ` AND EXISTS (SELECT 1 FROM post_hashtags h WHERE h.post_id = p.id AND h.tag = ?)`; params.push(String(tag).toLowerCase().replace(/^#/, '')); }
 
   if (feed === 'following') {
     if (!viewer) return res.json({ posts: [] });
-    sql += ` AND (
-      p.author_id = ?
-      OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = p.author_id)
-      OR (p.community_id IS NOT NULL AND EXISTS (SELECT 1 FROM community_members cm WHERE cm.community_id = p.community_id AND cm.user_id = ?))
-    )`;
+    sql += ` AND (p.author_id = ? OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.following_id = p.author_id) OR (p.community_id IS NOT NULL AND EXISTS (SELECT 1 FROM community_members cm WHERE cm.community_id = p.community_id AND cm.user_id = ?)))`;
     params.push(viewer.id, viewer.id, viewer.id);
   } else if (feed === 'saved') {
     if (!viewer) return res.json({ posts: [] });
@@ -826,7 +736,6 @@ app.get('/api/posts', (req, res) => {
     sql += ` AND (lower(p.title) LIKE ? OR lower(p.body) LIKE ? OR lower(COALESCE(c.name,'')) LIKE ? OR lower(u.display_name) LIKE ? OR lower(u.username) LIKE ?)`;
     params.push(`%${query}%`, `%${query}%`, `%${query}%`, `%${query}%`, `%${query}%`);
   }
-
   if (viewer) {
     sql += ` AND NOT EXISTS (SELECT 1 FROM blocks bl WHERE bl.blocker_id = ? AND bl.blocked_id = p.author_id)`;
     params.push(viewer.id);
@@ -838,31 +747,26 @@ app.get('/api/posts', (req, res) => {
   } else {
     sql += ` ORDER BY p.created_at DESC`;
   }
-
   sql += ` LIMIT 100`;
-  res.json({ posts: hydratePosts(db.prepare(sql).all(...params), viewer?.id || null) });
-});
+  res.json({ posts: await hydratePosts(await db.all(sql, params), viewer?.id || null) });
+}));
 
-app.get('/api/posts/:id', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const row = db.prepare(`${BASE_POST_SELECT} WHERE p.id = ?`).get(req.params.id);
+app.get('/api/posts/:id', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const row = await db.get(`${BASE_POST_SELECT} WHERE p.id = ?`, [req.params.id]);
   if (!row) return res.status(404).json({ error: 'Post not found.' });
-  res.json({ post: hydratePosts([row], viewer?.id || null)[0] });
-});
+  res.json({ post: (await hydratePosts([row], viewer?.id || null))[0] });
+}));
 
 app.post(
   '/api/posts',
   requireAuth,
-  upload.fields([
-    { name: 'images', maxCount: 4 },
-    { name: 'audio', maxCount: 1 },
-  ]),
-  (req, res) => {
+  upload.fields([{ name: 'images', maxCount: 4 }, { name: 'audio', maxCount: 1 }]),
+  wrap(async (req, res) => {
     const communityIdRaw = String(req.body.communityId || '').trim();
-    let comm = null;
-    if (communityIdRaw) {
-      comm = db.prepare(`SELECT * FROM communities WHERE id = ? OR slug = ?`).get(communityIdRaw, communityIdRaw);
-    }
+    const comm = communityIdRaw
+      ? await db.get(`SELECT * FROM communities WHERE id = ? OR slug = ?`, [communityIdRaw, communityIdRaw])
+      : null;
 
     const allowedTones = ['thought', 'story', 'critical', 'funny', 'question', 'audio'];
     const tone = allowedTones.includes(req.body.tone) ? req.body.tone : 'thought';
@@ -870,7 +774,7 @@ app.post(
     const body = String(req.body.body || '').trim().slice(0, 5000);
     const spoilerNote = String(req.body.spoilerNote || '').trim().slice(0, 120);
     const quotePostId = req.body.quotePostId ? String(req.body.quotePostId).trim() : null;
-    const quoted = quotePostId ? db.prepare(`SELECT id, author_id FROM posts WHERE id = ?`).get(quotePostId) : null;
+    const quoted = quotePostId ? await db.get(`SELECT id, author_id FROM posts WHERE id = ?`, [quotePostId]) : null;
 
     const imageFiles = req.files?.images || [];
     const audioFiles = req.files?.audio || [];
@@ -880,208 +784,164 @@ app.post(
 
     const postId = generateId('p_');
     const now = Date.now();
-    db.prepare(
+    await db.run(
       `INSERT INTO posts (id, author_id, community_id, tone, title, body, spoiler_note, quote_post_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(postId, req.user.id, comm ? comm.id : null, tone, title, body || (quoted ? 'Shared this post.' : ''), spoilerNote, quoted ? quoted.id : null, now);
-
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [postId, req.user.id, comm ? comm.id : null, tone, title, body || (quoted ? 'Shared this post.' : ''), spoilerNote, quoted ? quoted.id : null, now]
+    );
     if (comm) {
-      db.prepare(`INSERT OR IGNORE INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?)`).run(comm.id, req.user.id, now);
+      await db.run(`INSERT INTO community_members (community_id, user_id, joined_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, [comm.id, req.user.id, now]);
+    }
+    for (const tag of extractHashtags(`${title} ${body}`)) {
+      await db.run(`INSERT INTO post_hashtags (post_id, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, [postId, tag]);
     }
 
-    // Store hashtags
-    const tags = extractHashtags(`${title} ${body}`);
-    const insTag = db.prepare(`INSERT OR IGNORE INTO post_hashtags (post_id, tag) VALUES (?, ?)`);
-    for (const tag of tags) insTag.run(postId, tag);
-
-    // Media
-    const insertMedia = db.prepare(
-      `INSERT INTO post_media (id, post_id, kind, url, filename, mime_type, duration_sec, waveform_json, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
     let sort = 0;
     for (const img of imageFiles) {
-      insertMedia.run(generateId('m_'), postId, 'image', `/media/uploads/${img.filename}`, img.originalname || img.filename, img.mimetype, 0, '[]', sort++);
+      const saved = await saveUploadedFile(img);
+      await db.run(
+        `INSERT INTO post_media (id, post_id, kind, url, filename, mime_type, duration_sec, waveform_json, sort_order)
+         VALUES (?, ?, 'image', ?, ?, ?, 0, '[]', ?)`,
+        [generateId('m_'), postId, saved.url, img.originalname || saved.filename, img.mimetype, sort++]
+      );
     }
     if (audioFiles.length > 0) {
       const audio = audioFiles[0];
-      insertMedia.run(
-        generateId('m_'),
-        postId,
-        'audio',
-        `/media/uploads/${audio.filename}`,
-        audio.originalname || 'voice-note',
-        audio.mimetype,
-        Number(req.body.audioDuration) || 0,
-        parseWaveform(req.body.audioWaveform, 48),
-        sort++
+      const saved = await saveUploadedFile(audio);
+      await db.run(
+        `INSERT INTO post_media (id, post_id, kind, url, filename, mime_type, duration_sec, waveform_json, sort_order)
+         VALUES (?, ?, 'audio', ?, ?, ?, ?, ?, ?)`,
+        [generateId('m_'), postId, saved.url, audio.originalname || 'voice-note', audio.mimetype, Number(req.body.audioDuration) || 0, parseWaveform(req.body.audioWaveform, 48), sort++]
       );
     }
 
-    // Poll
     if (req.body.pollOptions) {
       try {
         const opts = JSON.parse(req.body.pollOptions);
         if (Array.isArray(opts)) {
           const clean = opts.map((o) => String(o).trim().slice(0, 90)).filter(Boolean).slice(0, 4);
           if (clean.length >= 2) {
-            const ins = db.prepare(`INSERT INTO poll_options (id, post_id, label, sort_order) VALUES (?, ?, ?, ?)`);
-            clean.forEach((label, idx) => ins.run(generateId('po_'), postId, label, idx));
+            for (let i = 0; i < clean.length; i++) {
+              await db.run(`INSERT INTO poll_options (id, post_id, label, sort_order) VALUES (?, ?, ?, ?)`, [generateId('po_'), postId, clean[i], i]);
+            }
           }
         }
       } catch {}
     }
 
     if (quoted) {
-      createNotification({
-        userId: quoted.author_id,
-        actorId: req.user.id,
-        type: 'quote',
-        entityType: 'post',
-        entityId: postId,
-        message: `${req.user.display_name} quoted your post`,
+      await createNotification({
+        userId: quoted.author_id, actorId: req.user.id, type: 'quote',
+        entityType: 'post', entityId: postId, message: `${req.user.display_name} quoted your post`,
       });
     }
-    handleMentions(`${title} ${body}`, req.user, 'post', postId, 'a post');
-
-    const row = db.prepare(`${BASE_POST_SELECT} WHERE p.id = ?`).get(postId);
-    res.status(201).json({ post: hydratePosts([row], req.user.id)[0] });
-  }
+    await handleMentions(`${title} ${body}`, req.user, 'post', postId, 'a post');
+    const row = await db.get(`${BASE_POST_SELECT} WHERE p.id = ?`, [postId]);
+    res.status(201).json({ post: (await hydratePosts([row], req.user.id))[0] });
+  })
 );
 
-app.patch('/api/posts/:id', requireAuth, (req, res) => {
-  const post = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(req.params.id);
+app.patch('/api/posts/:id', requireAuth, wrap(async (req, res) => {
+  const post = await db.get(`SELECT * FROM posts WHERE id = ?`, [req.params.id]);
   if (!post) return res.status(404).json({ error: 'Post not found.' });
   if (post.author_id !== req.user.id) return res.status(403).json({ error: 'You can only edit your own posts.' });
   const title = String(req.body.title ?? post.title).trim().slice(0, 140);
   const body = String(req.body.body ?? post.body).trim().slice(0, 5000);
-  db.prepare(`UPDATE posts SET title = ?, body = ?, edited_at = ? WHERE id = ?`).run(title, body, Date.now(), post.id);
-  db.prepare(`DELETE FROM post_hashtags WHERE post_id = ?`).run(post.id);
-  const insTag = db.prepare(`INSERT OR IGNORE INTO post_hashtags (post_id, tag) VALUES (?, ?)`);
-  for (const tag of extractHashtags(`${title} ${body}`)) insTag.run(post.id, tag);
-  const row = db.prepare(`${BASE_POST_SELECT} WHERE p.id = ?`).get(post.id);
-  res.json({ post: hydratePosts([row], req.user.id)[0] });
-});
+  await db.run(`UPDATE posts SET title = ?, body = ?, edited_at = ? WHERE id = ?`, [title, body, Date.now(), post.id]);
+  await db.run(`DELETE FROM post_hashtags WHERE post_id = ?`, [post.id]);
+  for (const tag of extractHashtags(`${title} ${body}`)) {
+    await db.run(`INSERT INTO post_hashtags (post_id, tag) VALUES (?, ?) ON CONFLICT DO NOTHING`, [post.id, tag]);
+  }
+  const row = await db.get(`${BASE_POST_SELECT} WHERE p.id = ?`, [post.id]);
+  res.json({ post: (await hydratePosts([row], req.user.id))[0] });
+}));
 
-app.delete('/api/posts/:id', requireAuth, (req, res) => {
-  const post = db.prepare(`SELECT * FROM posts WHERE id = ?`).get(req.params.id);
+app.delete('/api/posts/:id', requireAuth, wrap(async (req, res) => {
+  const post = await db.get(`SELECT * FROM posts WHERE id = ?`, [req.params.id]);
   if (!post) return res.status(404).json({ error: 'Post not found.' });
   const isStaff = req.user.role === 'owner' || req.user.role === 'moderator';
-  if (post.author_id !== req.user.id && !isStaff) {
-    return res.status(403).json({ error: 'You can only delete your own posts.' });
-  }
-  const media = db.prepare(`SELECT url FROM post_media WHERE post_id = ?`).all(post.id);
-  for (const m of media) {
-    if (m.url.startsWith('/media/uploads/')) {
-      const fp = path.join(UPLOADS_DIR, path.basename(m.url));
-      if (fs.existsSync(fp)) fs.unlinkSync(fp);
-    }
-  }
-  db.prepare(`DELETE FROM posts WHERE id = ?`).run(post.id);
+  if (post.author_id !== req.user.id && !isStaff) return res.status(403).json({ error: 'You can only delete your own posts.' });
+  const media = await db.all(`SELECT url FROM post_media WHERE post_id = ?`, [post.id]);
+  for (const m of media) await deleteUploadedUrl(m.url);
+  await db.run(`DELETE FROM posts WHERE id = ?`, [post.id]);
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/posts/:id/react', requireAuth, (req, res) => {
+app.post('/api/posts/:id/react', requireAuth, wrap(async (req, res) => {
   const allowed = ['heart', 'haha', 'insightful', 'spicy', 'thinking'];
   const reaction = String(req.body.reaction || '');
   if (!allowed.includes(reaction)) return res.status(400).json({ error: 'Invalid reaction.' });
-  const post = db.prepare(`SELECT id, author_id, title FROM posts WHERE id = ?`).get(req.params.id);
+  const post = await db.get(`SELECT id, author_id FROM posts WHERE id = ?`, [req.params.id]);
   if (!post) return res.status(404).json({ error: 'Post not found.' });
-
-  const has = db.prepare(`SELECT 1 FROM post_reactions WHERE post_id = ? AND user_id = ? AND reaction = ?`).get(req.params.id, req.user.id, reaction);
+  const has = await db.get(`SELECT 1 FROM post_reactions WHERE post_id = ? AND user_id = ? AND reaction = ?`, [req.params.id, req.user.id, reaction]);
   if (has) {
-    db.prepare(`DELETE FROM post_reactions WHERE post_id = ? AND user_id = ? AND reaction = ?`).run(req.params.id, req.user.id, reaction);
+    await db.run(`DELETE FROM post_reactions WHERE post_id = ? AND user_id = ? AND reaction = ?`, [req.params.id, req.user.id, reaction]);
   } else {
-    db.prepare(`INSERT INTO post_reactions (post_id, user_id, reaction, created_at) VALUES (?, ?, ?, ?)`).run(req.params.id, req.user.id, reaction, Date.now());
+    await db.run(`INSERT INTO post_reactions (post_id, user_id, reaction, created_at) VALUES (?, ?, ?, ?)`, [req.params.id, req.user.id, reaction, Date.now()]);
     const emojiMap = { heart: '❤️', haha: '😂', insightful: '💡', spicy: '🔥', thinking: '🤔' };
-    createNotification({
-      userId: post.author_id,
-      actorId: req.user.id,
-      type: 'react',
-      entityType: 'post',
-      entityId: post.id,
-      message: `${req.user.display_name} reacted ${emojiMap[reaction]} to your post`,
+    await createNotification({
+      userId: post.author_id, actorId: req.user.id, type: 'react',
+      entityType: 'post', entityId: post.id, message: `${req.user.display_name} reacted ${emojiMap[reaction]} to your post`,
     });
   }
-  const row = db.prepare(`${BASE_POST_SELECT} WHERE p.id = ?`).get(req.params.id);
-  res.json({ post: hydratePosts([row], req.user.id)[0] });
-});
+  const row = await db.get(`${BASE_POST_SELECT} WHERE p.id = ?`, [req.params.id]);
+  res.json({ post: (await hydratePosts([row], req.user.id))[0] });
+}));
 
-app.post('/api/posts/:id/bookmark', requireAuth, (req, res) => {
-  if (!db.prepare(`SELECT 1 FROM posts WHERE id = ?`).get(req.params.id)) return res.status(404).json({ error: 'Post not found.' });
-  const has = db.prepare(`SELECT 1 FROM bookmarks WHERE post_id = ? AND user_id = ?`).get(req.params.id, req.user.id);
-  if (has) db.prepare(`DELETE FROM bookmarks WHERE post_id = ? AND user_id = ?`).run(req.params.id, req.user.id);
-  else db.prepare(`INSERT INTO bookmarks (post_id, user_id, created_at) VALUES (?, ?, ?)`).run(req.params.id, req.user.id, Date.now());
+app.post('/api/posts/:id/bookmark', requireAuth, wrap(async (req, res) => {
+  if (!(await db.get(`SELECT 1 FROM posts WHERE id = ?`, [req.params.id]))) return res.status(404).json({ error: 'Post not found.' });
+  const has = await db.get(`SELECT 1 FROM bookmarks WHERE post_id = ? AND user_id = ?`, [req.params.id, req.user.id]);
+  if (has) await db.run(`DELETE FROM bookmarks WHERE post_id = ? AND user_id = ?`, [req.params.id, req.user.id]);
+  else await db.run(`INSERT INTO bookmarks (post_id, user_id, created_at) VALUES (?, ?, ?)`, [req.params.id, req.user.id, Date.now()]);
   res.json({ bookmarked: !has });
-});
+}));
 
-app.post('/api/posts/:id/vote', requireAuth, (req, res) => {
+app.post('/api/posts/:id/vote', requireAuth, wrap(async (req, res) => {
   const optionId = String(req.body.optionId || '');
-  if (!db.prepare(`SELECT 1 FROM poll_options WHERE id = ? AND post_id = ?`).get(optionId, req.params.id)) {
+  if (!(await db.get(`SELECT 1 FROM poll_options WHERE id = ? AND post_id = ?`, [optionId, req.params.id]))) {
     return res.status(400).json({ error: 'Invalid poll option.' });
   }
-  db.prepare(
+  await db.run(
     `INSERT INTO poll_votes (post_id, option_id, user_id, created_at) VALUES (?, ?, ?, ?)
-     ON CONFLICT(post_id, user_id) DO UPDATE SET option_id = excluded.option_id, created_at = excluded.created_at`
-  ).run(req.params.id, optionId, req.user.id, Date.now());
-  const row = db.prepare(`${BASE_POST_SELECT} WHERE p.id = ?`).get(req.params.id);
-  res.json({ post: hydratePosts([row], req.user.id)[0] });
-});
+     ON CONFLICT(post_id, user_id) DO UPDATE SET option_id = excluded.option_id, created_at = excluded.created_at`,
+    [req.params.id, optionId, req.user.id, Date.now()]
+  );
+  const row = await db.get(`${BASE_POST_SELECT} WHERE p.id = ?`, [req.params.id]);
+  res.json({ post: (await hydratePosts([row], req.user.id))[0] });
+}));
 
 // -------------------- COMMENTS --------------------
-app.get('/api/posts/:id/comments', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const rows = db
-    .prepare(
-      `SELECT cm.*,
-         u.username as author_username, u.display_name as author_display_name, u.avatar_color as author_avatar_color, u.avatar_url as author_avatar_url,
-         (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id = cm.id) as likes_count,
-         EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id = cm.id AND cl.user_id = ?) as liked
-       FROM comments cm
-       JOIN users u ON u.id = cm.author_id
-       WHERE cm.post_id = ?
-       ORDER BY cm.created_at ASC`
-    )
-    .all(viewer ? viewer.id : '', req.params.id);
-
+app.get('/api/posts/:id/comments', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const rows = await db.all(
+    `SELECT cm.*,
+       u.username as author_username, u.display_name as author_display_name, u.avatar_color as author_avatar_color, u.avatar_url as author_avatar_url,
+       (SELECT COUNT(*) FROM comment_likes cl WHERE cl.comment_id = cm.id) as likes_count,
+       EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id = cm.id AND cl.user_id = ?) as liked
+     FROM comments cm JOIN users u ON u.id = cm.author_id
+     WHERE cm.post_id = ? ORDER BY cm.created_at ASC`,
+    [viewer ? viewer.id : '', req.params.id]
+  );
   res.json({
     comments: rows.map((c) => {
       let wf = [];
       try { wf = JSON.parse(c.audio_waveform_json || '[]'); } catch {}
       return {
-        id: c.id,
-        postId: c.post_id,
-        parentId: c.parent_id || null,
-        body: c.body,
-        toneTag: c.tone_tag || '',
-        imageUrl: c.image_url || null,
-        audioUrl: c.audio_url || null,
-        audioDuration: c.audio_duration || 0,
-        audioWaveform: wf,
-        likesCount: c.likes_count || 0,
-        liked: Boolean(c.liked),
-        createdAt: c.created_at,
-        author: {
-          id: c.author_id,
-          username: c.author_username,
-          displayName: c.author_display_name,
-          avatarColor: c.author_avatar_color,
-          avatarUrl: c.author_avatar_url || null,
-        },
+        id: c.id, postId: c.post_id, parentId: c.parent_id || null, body: c.body, toneTag: c.tone_tag || '',
+        imageUrl: c.image_url || null, audioUrl: c.audio_url || null, audioDuration: num(c.audio_duration),
+        audioWaveform: wf, likesCount: num(c.likes_count), liked: Boolean(num(c.liked) || c.liked === true), createdAt: num(c.created_at),
+        author: { id: c.author_id, username: c.author_username, displayName: c.author_display_name, avatarColor: c.author_avatar_color, avatarUrl: c.author_avatar_url || null },
       };
     }),
   });
-});
+}));
 
 app.post(
   '/api/posts/:id/comments',
   requireAuth,
-  upload.fields([
-    { name: 'image', maxCount: 1 },
-    { name: 'audio', maxCount: 1 },
-  ]),
-  (req, res) => {
-    const post = db.prepare(`SELECT id, author_id FROM posts WHERE id = ?`).get(req.params.id);
+  upload.fields([{ name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 }]),
+  wrap(async (req, res) => {
+    const post = await db.get(`SELECT id, author_id FROM posts WHERE id = ?`, [req.params.id]);
     if (!post) return res.status(404).json({ error: 'Post not found.' });
     const body = String(req.body.body || '').trim().slice(0, 2000);
     const parentId = req.body.parentId ? String(req.body.parentId).trim() : null;
@@ -1092,78 +952,61 @@ app.post(
 
     let parent = null;
     if (parentId) {
-      parent = db.prepare(`SELECT id, author_id FROM comments WHERE id = ? AND post_id = ?`).get(parentId, post.id);
+      parent = await db.get(`SELECT id, author_id FROM comments WHERE id = ? AND post_id = ?`, [parentId, post.id]);
       if (!parent) return res.status(400).json({ error: 'Parent comment not found.' });
     }
-
     const id = generateId('cm_');
     const now = Date.now();
-    const imageUrl = imageFile ? `/media/uploads/${imageFile.filename}` : null;
-    const audioUrl = audioFile ? `/media/uploads/${audioFile.filename}` : null;
+    const imageUrl = imageFile ? (await saveUploadedFile(imageFile)).url : null;
+    const audioUrl = audioFile ? (await saveUploadedFile(audioFile)).url : null;
     const wfJson = audioFile ? parseWaveform(req.body.audioWaveform, 36) : '[]';
     const finalBody = body || (audioFile ? 'Dropped a voice reply.' : '');
 
-    db.prepare(
+    await db.run(
       `INSERT INTO comments (id, post_id, author_id, parent_id, body, tone_tag, image_url, audio_url, audio_duration, audio_waveform_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, post.id, req.user.id, parentId, finalBody, toneTag, imageUrl, audioUrl, Number(req.body.audioDuration) || 0, wfJson, now);
-
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, post.id, req.user.id, parentId, finalBody, toneTag, imageUrl, audioUrl, Number(req.body.audioDuration) || 0, wfJson, now]
+    );
     if (parent) {
-      createNotification({
-        userId: parent.author_id,
-        actorId: req.user.id,
-        type: 'reply',
-        entityType: 'post',
-        entityId: post.id,
-        message: `${req.user.display_name} replied to your comment`,
-      });
+      await createNotification({ userId: parent.author_id, actorId: req.user.id, type: 'reply', entityType: 'post', entityId: post.id, message: `${req.user.display_name} replied to your comment` });
     } else {
-      createNotification({
-        userId: post.author_id,
-        actorId: req.user.id,
-        type: 'comment',
-        entityType: 'post',
-        entityId: post.id,
-        message: `${req.user.display_name} commented on your post`,
-      });
+      await createNotification({ userId: post.author_id, actorId: req.user.id, type: 'comment', entityType: 'post', entityId: post.id, message: `${req.user.display_name} commented on your post` });
     }
-    handleMentions(finalBody, req.user, 'post', post.id, 'a comment');
-
+    await handleMentions(finalBody, req.user, 'post', post.id, 'a comment');
     res.status(201).json({
       comment: {
         id, postId: post.id, parentId, body: finalBody, toneTag, imageUrl, audioUrl,
-        audioDuration: Number(req.body.audioDuration) || 0,
-        audioWaveform: JSON.parse(wfJson),
-        likesCount: 0, liked: false, createdAt: now,
-        author: sanitizeUser(req.user),
+        audioDuration: Number(req.body.audioDuration) || 0, audioWaveform: JSON.parse(wfJson),
+        likesCount: 0, liked: false, createdAt: now, author: sanitizeUser(req.user),
       },
     });
-  }
+  })
 );
 
-app.post('/api/comments/:id/like', requireAuth, (req, res) => {
-  if (!db.prepare(`SELECT id FROM comments WHERE id = ?`).get(req.params.id)) return res.status(404).json({ error: 'Comment not found.' });
-  const has = db.prepare(`SELECT 1 FROM comment_likes WHERE comment_id = ? AND user_id = ?`).get(req.params.id, req.user.id);
-  if (has) db.prepare(`DELETE FROM comment_likes WHERE comment_id = ? AND user_id = ?`).run(req.params.id, req.user.id);
-  else db.prepare(`INSERT INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)`).run(req.params.id, req.user.id, Date.now());
-  const cnt = db.prepare(`SELECT COUNT(*) as cnt FROM comment_likes WHERE comment_id = ?`).get(req.params.id).cnt;
+app.post('/api/comments/:id/like', requireAuth, wrap(async (req, res) => {
+  if (!(await db.get(`SELECT id FROM comments WHERE id = ?`, [req.params.id]))) return res.status(404).json({ error: 'Comment not found.' });
+  const has = await db.get(`SELECT 1 FROM comment_likes WHERE comment_id = ? AND user_id = ?`, [req.params.id, req.user.id]);
+  if (has) await db.run(`DELETE FROM comment_likes WHERE comment_id = ? AND user_id = ?`, [req.params.id, req.user.id]);
+  else await db.run(`INSERT INTO comment_likes (comment_id, user_id, created_at) VALUES (?, ?, ?)`, [req.params.id, req.user.id, Date.now()]);
+  const cnt = num((await db.get(`SELECT COUNT(*) as cnt FROM comment_likes WHERE comment_id = ?`, [req.params.id]))?.cnt);
   res.json({ liked: !has, likesCount: cnt });
-});
+}));
 
-app.delete('/api/comments/:id', requireAuth, (req, res) => {
-  const c = db.prepare(`SELECT * FROM comments WHERE id = ?`).get(req.params.id);
+app.delete('/api/comments/:id', requireAuth, wrap(async (req, res) => {
+  const c = await db.get(`SELECT * FROM comments WHERE id = ?`, [req.params.id]);
   if (!c) return res.status(404).json({ error: 'Comment not found.' });
-  if (c.author_id !== req.user.id) return res.status(403).json({ error: 'You can only delete your own comments.' });
-  db.prepare(`DELETE FROM comments WHERE id = ?`).run(c.id);
+  if (c.author_id !== req.user.id && req.user.role !== 'owner' && req.user.role !== 'moderator') {
+    return res.status(403).json({ error: 'You can only delete your own comments.' });
+  }
+  await db.run(`DELETE FROM comments WHERE id = ?`, [c.id]);
   res.json({ ok: true });
-});
+}));
 
-// -------------------- GROUPS & CONVERSATIONS / DMs --------------------
-app.get('/api/groups', (req, res) => {
-  const viewer = getCurrentUser(req);
+// -------------------- GROUPS & MESSAGES --------------------
+app.get('/api/groups', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
   const q = String(req.query.q || '').trim().toLowerCase();
   const mineOnly = req.query.mine === '1';
-
   let sql = `SELECT * FROM conversations WHERE kind = 'group'`;
   const params = [];
   if (mineOnly) {
@@ -1173,485 +1016,368 @@ app.get('/api/groups', (req, res) => {
   } else if (viewer) {
     sql += ` AND (is_public = 1 OR EXISTS (SELECT 1 FROM conversation_members cm WHERE cm.conversation_id = conversations.id AND cm.user_id = ?))`;
     params.push(viewer.id);
-  } else {
-    sql += ` AND is_public = 1`;
-  }
-  if (q) {
-    sql += ` AND (lower(name) LIKE ? OR lower(description) LIKE ?)`;
-    params.push(`%${q}%`, `%${q}%`);
-  }
+  } else sql += ` AND is_public = 1`;
+  if (q) { sql += ` AND (lower(name) LIKE ? OR lower(description) LIKE ?)`; params.push(`%${q}%`, `%${q}%`); }
   sql += ` ORDER BY created_at DESC`;
-  res.json({ groups: hydrateConversations(db.prepare(sql).all(...params), viewer?.id || null) });
-});
+  res.json({ groups: await hydrateConversations(await db.all(sql, params), viewer?.id || null) });
+}));
 
-app.post('/api/groups', requireAuth, (req, res) => {
+app.post('/api/groups', requireAuth, wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 56);
   const description = String(req.body.description || '').trim().slice(0, 320);
   const icon = String(req.body.icon || '👥').trim().slice(0, 8);
   const color = /^#[0-9A-Fa-f]{6}$/.test(req.body.color || '') ? req.body.color : '#7C3AED';
   const isPublic = req.body.isPublic !== false ? 1 : 0;
   const memberIds = Array.isArray(req.body.memberIds) ? req.body.memberIds.map(String) : [];
-
   if (!name || name.length < 2) return res.status(400).json({ error: 'Group name must be at least 2 characters.' });
-
   const id = generateId('g_');
   const inviteCode = generateInviteCode();
   const now = Date.now();
-  db.prepare(
+  await db.run(
     `INSERT INTO conversations (id, kind, name, description, icon, color, is_public, invite_code, owner_id, created_at)
-     VALUES (?, 'group', ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, name, description, icon, color, isPublic, inviteCode, req.user.id, now);
-
-  const insMember = db.prepare(`INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, ?, ?, ?)`);
-  insMember.run(id, req.user.id, 'owner', now, now);
-
+     VALUES (?, 'group', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, name, description, icon, color, isPublic, inviteCode, req.user.id, now]
+  );
+  await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'owner', ?, ?) ON CONFLICT DO NOTHING`, [id, req.user.id, now, now]);
   for (const uid of memberIds) {
-    if (uid !== req.user.id && db.prepare(`SELECT 1 FROM users WHERE id = ?`).get(uid)) {
-      insMember.run(id, uid, 'member', 0, now);
-      createNotification({
-        userId: uid,
-        actorId: req.user.id,
-        type: 'group_join',
-        entityType: 'conversation',
-        entityId: id,
-        message: `${req.user.display_name} added you to group "${name}"`,
-      });
+    if (uid !== req.user.id && (await db.get(`SELECT 1 FROM users WHERE id = ?`, [uid]))) {
+      await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?) ON CONFLICT DO NOTHING`, [id, uid, now]);
+      await createNotification({ userId: uid, actorId: req.user.id, type: 'group_join', entityType: 'conversation', entityId: id, message: `${req.user.display_name} added you to group "${name}"` });
     }
   }
+  const created = await db.get(`SELECT * FROM conversations WHERE id = ?`, [id]);
+  res.status(201).json({ group: (await hydrateConversations([created], req.user.id))[0] });
+}));
 
-  const created = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id);
-  res.status(201).json({ group: hydrateConversations([created], req.user.id)[0] });
-});
-
-app.post('/api/groups/join-code', requireAuth, (req, res) => {
+app.post('/api/groups/join-code', requireAuth, wrap(async (req, res) => {
   const code = String(req.body.code || '').trim().toUpperCase();
   if (!code) return res.status(400).json({ error: 'Enter an invite code.' });
-  const group = db.prepare(`SELECT * FROM conversations WHERE kind = 'group' AND upper(invite_code) = ?`).get(code);
+  const group = await db.get(`SELECT * FROM conversations WHERE kind = 'group' AND upper(invite_code) = ?`, [code]);
   if (!group) return res.status(404).json({ error: 'No group found with that invite code.' });
-
-  const exists = db.prepare(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`).get(group.id, req.user.id);
-  if (!exists) {
-    db.prepare(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`).run(group.id, req.user.id, Date.now());
-    createNotification({
-      userId: group.owner_id,
-      actorId: req.user.id,
-      type: 'group_join',
-      entityType: 'conversation',
-      entityId: group.id,
-      message: `${req.user.display_name} joined your group "${group.name}"`,
-    });
+  if (!(await db.get(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`, [group.id, req.user.id]))) {
+    await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`, [group.id, req.user.id, Date.now()]);
+    await createNotification({ userId: group.owner_id, actorId: req.user.id, type: 'group_join', entityType: 'conversation', entityId: group.id, message: `${req.user.display_name} joined your group "${group.name}"` });
   }
-  res.json({ group: hydrateConversations([group], req.user.id)[0] });
-});
+  res.json({ group: (await hydrateConversations([group], req.user.id))[0] });
+}));
 
-app.post('/api/groups/:id/join', requireAuth, (req, res) => {
-  const group = db.prepare(`SELECT * FROM conversations WHERE id = ? AND kind = 'group'`).get(req.params.id);
+app.post('/api/groups/:id/join', requireAuth, wrap(async (req, res) => {
+  const group = await db.get(`SELECT * FROM conversations WHERE id = ? AND kind = 'group'`, [req.params.id]);
   if (!group) return res.status(404).json({ error: 'Group not found.' });
-  const exists = db.prepare(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`).get(group.id, req.user.id);
+  const exists = await db.get(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`, [group.id, req.user.id]);
   if (exists) {
     if (group.owner_id === req.user.id) return res.status(400).json({ error: 'Owners cannot leave their own group — delete it instead.' });
-    db.prepare(`DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?`).run(group.id, req.user.id);
+    await db.run(`DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?`, [group.id, req.user.id]);
   } else {
-    if (!group.is_public) return res.status(403).json({ error: 'This group is private. Use an invite code to join.' });
-    db.prepare(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`).run(group.id, req.user.id, Date.now());
-    createNotification({
-      userId: group.owner_id,
-      actorId: req.user.id,
-      type: 'group_join',
-      entityType: 'conversation',
-      entityId: group.id,
-      message: `${req.user.display_name} joined "${group.name}"`,
-    });
+    if (!num(group.is_public)) return res.status(403).json({ error: 'This group is private. Use an invite code to join.' });
+    await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`, [group.id, req.user.id, Date.now()]);
+    await createNotification({ userId: group.owner_id, actorId: req.user.id, type: 'group_join', entityType: 'conversation', entityId: group.id, message: `${req.user.display_name} joined "${group.name}"` });
   }
-  res.json({ group: hydrateConversations([group], req.user.id)[0] });
-});
+  res.json({ group: (await hydrateConversations([group], req.user.id))[0] });
+}));
 
-app.delete('/api/groups/:id', requireAuth, (req, res) => {
-  const group = db.prepare(`SELECT * FROM conversations WHERE id = ? AND kind = 'group'`).get(req.params.id);
+app.delete('/api/groups/:id', requireAuth, wrap(async (req, res) => {
+  const group = await db.get(`SELECT * FROM conversations WHERE id = ? AND kind = 'group'`, [req.params.id]);
   if (!group) return res.status(404).json({ error: 'Group not found.' });
-  if (group.owner_id !== req.user.id) return res.status(403).json({ error: 'Only the group owner can delete this group.' });
-  db.prepare(`DELETE FROM conversations WHERE id = ?`).run(group.id);
+  if (group.owner_id !== req.user.id && req.user.role !== 'owner') return res.status(403).json({ error: 'Only the group owner can delete this group.' });
+  await db.run(`DELETE FROM conversations WHERE id = ?`, [group.id]);
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/conversations', requireAuth, (req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT c.*
-       FROM conversations c
-       JOIN conversation_members cm ON cm.conversation_id = c.id
-       WHERE cm.user_id = ?
-       ORDER BY COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC`
-    )
-    .all(req.user.id);
-  res.json({ conversations: hydrateConversations(rows, req.user.id) });
-});
+app.get('/api/conversations', requireAuth, wrap(async (req, res) => {
+  const rows = await db.all(
+    `SELECT c.* FROM conversations c
+     JOIN conversation_members cm ON cm.conversation_id = c.id
+     WHERE cm.user_id = ?
+     ORDER BY COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC`,
+    [req.user.id]
+  );
+  res.json({ conversations: await hydrateConversations(rows, req.user.id) });
+}));
 
-app.post('/api/conversations/dm', requireAuth, (req, res) => {
+app.post('/api/conversations/dm', requireAuth, wrap(async (req, res) => {
   const targetId = String(req.body.userId || '').trim();
-  const target = db.prepare(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`).get(targetId, targetId);
+  const target = await db.get(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`, [targetId, targetId]);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot message yourself.' });
-  const isBlocked = db
-    .prepare(`SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)`)
-    .get(req.user.id, target.id, target.id, req.user.id);
-  if (isBlocked) return res.status(403).json({ error: 'Messaging is unavailable between blocked users.' });
-
-  const existing = db
-    .prepare(
-      `SELECT c.* FROM conversations c
-       JOIN conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
-       JOIN conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
-       WHERE c.kind = 'dm'
-       LIMIT 1`
-    )
-    .get(req.user.id, target.id);
-
-  if (existing) return res.json({ conversation: hydrateConversations([existing], req.user.id)[0] });
-
+  if (await db.get(`SELECT 1 FROM blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)`, [req.user.id, target.id, target.id, req.user.id])) {
+    return res.status(403).json({ error: 'Messaging is unavailable between blocked users.' });
+  }
+  const existing = await db.get(
+    `SELECT c.* FROM conversations c
+     JOIN conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
+     JOIN conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
+     WHERE c.kind = 'dm' LIMIT 1`,
+    [req.user.id, target.id]
+  );
+  if (existing) return res.json({ conversation: (await hydrateConversations([existing], req.user.id))[0] });
   const id = generateId('dm_');
   const now = Date.now();
-  db.prepare(`INSERT INTO conversations (id, kind, name, created_at) VALUES (?, 'dm', '', ?)`).run(id, now);
-  db.prepare(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', ?, ?)`).run(id, req.user.id, now, now);
-  db.prepare(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`).run(id, target.id, now);
+  await db.run(`INSERT INTO conversations (id, kind, name, created_at) VALUES (?, 'dm', '', ?)`, [id, now]);
+  await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', ?, ?)`, [id, req.user.id, now, now]);
+  await db.run(`INSERT INTO conversation_members (conversation_id, user_id, role, last_read_at, joined_at) VALUES (?, ?, 'member', 0, ?)`, [id, target.id, now]);
+  const created = await db.get(`SELECT * FROM conversations WHERE id = ?`, [id]);
+  res.status(201).json({ conversation: (await hydrateConversations([created], req.user.id))[0] });
+}));
 
-  const created = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id);
-  res.status(201).json({ conversation: hydrateConversations([created], req.user.id)[0] });
-});
-
-app.get('/api/conversations/:id/messages', requireAuth, (req, res) => {
-  const member = db.prepare(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`).get(req.params.id, req.user.id);
-  if (!member) return res.status(403).json({ error: 'Join this conversation to view messages.' });
-
-  const rows = db
-    .prepare(
-      `SELECT m.*,
-         u.username as sender_username, u.display_name as sender_display_name, u.avatar_color as sender_avatar_color, u.avatar_url as sender_avatar_url,
-         rm.body as reply_body, ru.display_name as reply_sender_name
-       FROM messages m
-       JOIN users u ON u.id = m.sender_id
-       LEFT JOIN messages rm ON rm.id = m.reply_to_id
-       LEFT JOIN users ru ON ru.id = rm.sender_id
-       WHERE m.conversation_id = ?
-       ORDER BY m.created_at ASC
-       LIMIT 200`
-    )
-    .all(req.params.id);
-
-  // Mark as read
-  db.prepare(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`).run(Date.now(), req.params.id, req.user.id);
-
+app.get('/api/conversations/:id/messages', requireAuth, wrap(async (req, res) => {
+  if (!(await db.get(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`, [req.params.id, req.user.id]))) {
+    return res.status(403).json({ error: 'Join this conversation to view messages.' });
+  }
+  const rows = await db.all(
+    `SELECT m.*,
+       u.username as sender_username, u.display_name as sender_display_name, u.avatar_color as sender_avatar_color, u.avatar_url as sender_avatar_url,
+       rm.body as reply_body, ru.display_name as reply_sender_name
+     FROM messages m
+     JOIN users u ON u.id = m.sender_id
+     LEFT JOIN messages rm ON rm.id = m.reply_to_id
+     LEFT JOIN users ru ON ru.id = rm.sender_id
+     WHERE m.conversation_id = ? ORDER BY m.created_at ASC LIMIT 200`,
+    [req.params.id]
+  );
+  await db.run(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`, [Date.now(), req.params.id, req.user.id]);
   res.json({
     messages: rows.map((m) => {
       let wf = [];
       try { wf = JSON.parse(m.audio_waveform_json || '[]'); } catch {}
       return {
-        id: m.id,
-        conversationId: m.conversation_id,
-        body: m.body || '',
-        imageUrl: m.image_url || null,
-        audioUrl: m.audio_url || null,
-        audioDuration: m.audio_duration || 0,
-        audioWaveform: wf,
-        createdAt: m.created_at,
-        replyTo: m.reply_to_id
-          ? { id: m.reply_to_id, body: m.reply_body || 'Media message', senderName: m.reply_sender_name || 'Someone' }
-          : null,
-        sender: {
-          id: m.sender_id,
-          username: m.sender_username,
-          displayName: m.sender_display_name,
-          avatarColor: m.sender_avatar_color,
-          avatarUrl: m.sender_avatar_url || null,
-        },
+        id: m.id, conversationId: m.conversation_id, body: m.body || '',
+        imageUrl: m.image_url || null, audioUrl: m.audio_url || null,
+        audioDuration: num(m.audio_duration), audioWaveform: wf, createdAt: num(m.created_at),
+        replyTo: m.reply_to_id ? { id: m.reply_to_id, body: m.reply_body || 'Media message', senderName: m.reply_sender_name || 'Someone' } : null,
+        sender: { id: m.sender_id, username: m.sender_username, displayName: m.sender_display_name, avatarColor: m.sender_avatar_color, avatarUrl: m.sender_avatar_url || null },
       };
     }),
   });
-});
+}));
 
 app.post(
   '/api/conversations/:id/messages',
   requireAuth,
-  upload.fields([
-    { name: 'image', maxCount: 1 },
-    { name: 'audio', maxCount: 1 },
-  ]),
-  (req, res) => {
-    const member = db.prepare(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`).get(req.params.id, req.user.id);
-    if (!member) return res.status(403).json({ error: 'You are not a member of this conversation.' });
-
+  upload.fields([{ name: 'image', maxCount: 1 }, { name: 'audio', maxCount: 1 }]),
+  wrap(async (req, res) => {
+    if (!(await db.get(`SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`, [req.params.id, req.user.id]))) {
+      return res.status(403).json({ error: 'You are not a member of this conversation.' });
+    }
     const body = String(req.body.body || '').trim().slice(0, 2000);
     const replyToId = req.body.replyToId ? String(req.body.replyToId).trim() : null;
     const imageFile = req.files?.image?.[0];
     const audioFile = req.files?.audio?.[0];
-    if (!body && !imageFile && !audioFile) return res.status(400).json({ error: 'Write a message or attach a photo or voice note.' });
-
+    if (!body && !imageFile && !audioFile) return res.status(400).json({ error: 'Write a message or attach media.' });
     const id = generateId('msg_');
     const now = Date.now();
-    const imageUrl = imageFile ? `/media/uploads/${imageFile.filename}` : null;
-    const audioUrl = audioFile ? `/media/uploads/${audioFile.filename}` : null;
+    const imageUrl = imageFile ? (await saveUploadedFile(imageFile)).url : null;
+    const audioUrl = audioFile ? (await saveUploadedFile(audioFile)).url : null;
     const wfJson = audioFile ? parseWaveform(req.body.audioWaveform, 32) : '[]';
     const dur = Number(req.body.audioDuration) || 0;
-
-    db.prepare(
+    await db.run(
       `INSERT INTO messages (id, conversation_id, sender_id, body, image_url, audio_url, audio_duration, audio_waveform_json, reply_to_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, req.params.id, req.user.id, body, imageUrl, audioUrl, dur, wfJson, replyToId, now);
-
-    db.prepare(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`).run(now, req.params.id, req.user.id);
-
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, req.params.id, req.user.id, body, imageUrl, audioUrl, dur, wfJson, replyToId, now]
+    );
+    await db.run(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`, [now, req.params.id, req.user.id]);
     let replyTo = null;
     if (replyToId) {
-      const rm = db.prepare(`SELECT m.id, m.body, u.display_name FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`).get(replyToId);
+      const rm = await db.get(`SELECT m.id, m.body, u.display_name FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?`, [replyToId]);
       if (rm) replyTo = { id: rm.id, body: rm.body || 'Media message', senderName: rm.display_name };
     }
-
     res.status(201).json({
       message: {
         id, conversationId: req.params.id, body, imageUrl, audioUrl,
-        audioDuration: dur, audioWaveform: JSON.parse(wfJson), createdAt: now,
-        replyTo,
-        sender: sanitizeUser(req.user),
+        audioDuration: dur, audioWaveform: JSON.parse(wfJson), createdAt: now, replyTo, sender: sanitizeUser(req.user),
       },
     });
-  }
+  })
 );
 
-app.post('/api/conversations/:id/read', requireAuth, (req, res) => {
-  db.prepare(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`).run(Date.now(), req.params.id, req.user.id);
+app.post('/api/conversations/:id/read', requireAuth, wrap(async (req, res) => {
+  await db.run(`UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`, [Date.now(), req.params.id, req.user.id]);
   res.json({ ok: true });
-});
+}));
 
-app.delete('/api/messages/:id', requireAuth, (req, res) => {
-  const m = db.prepare(`SELECT * FROM messages WHERE id = ?`).get(req.params.id);
+app.delete('/api/messages/:id', requireAuth, wrap(async (req, res) => {
+  const m = await db.get(`SELECT * FROM messages WHERE id = ?`, [req.params.id]);
   if (!m) return res.status(404).json({ error: 'Message not found.' });
   if (m.sender_id !== req.user.id) return res.status(403).json({ error: 'You can only delete your own messages.' });
-  db.prepare(`DELETE FROM messages WHERE id = ?`).run(m.id);
+  await db.run(`DELETE FROM messages WHERE id = ?`, [m.id]);
   res.json({ ok: true });
-});
+}));
 
 // -------------------- BLOCKS, REPORTS & SAFETY --------------------
-app.post('/api/users/:id/block', requireAuth, (req, res) => {
-  const target = db.prepare(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`).get(req.params.id, req.params.id);
+app.post('/api/users/:id/block', requireAuth, wrap(async (req, res) => {
+  const target = await db.get(`SELECT * FROM users WHERE id = ? OR lower(username) = lower(?)`, [req.params.id, req.params.id]);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   if (target.id === req.user.id) return res.status(400).json({ error: 'You cannot block yourself.' });
-
-  const exists = db.prepare(`SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?`).get(req.user.id, target.id);
+  const exists = await db.get(`SELECT 1 FROM blocks WHERE blocker_id = ? AND blocked_id = ?`, [req.user.id, target.id]);
   if (exists) {
-    db.prepare(`DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?`).run(req.user.id, target.id);
+    await db.run(`DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?`, [req.user.id, target.id]);
   } else {
-    db.prepare(`INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)`).run(req.user.id, target.id, Date.now());
-    db.prepare(`DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)`).run(
-      req.user.id, target.id, target.id, req.user.id
-    );
+    await db.run(`INSERT INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)`, [req.user.id, target.id, Date.now()]);
+    await db.run(`DELETE FROM follows WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)`, [req.user.id, target.id, target.id, req.user.id]);
   }
-  res.json({ blocked: !exists, user: hydrateUsers([target], req.user.id)[0] });
-});
+  res.json({ blocked: !exists, user: (await hydrateUsers([target], req.user.id))[0] });
+}));
 
-app.get('/api/blocks', requireAuth, (req, res) => {
-  const rows = db
-    .prepare(`SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ? ORDER BY b.created_at DESC`)
-    .all(req.user.id);
-  res.json({ users: hydrateUsers(rows, req.user.id) });
-});
+app.get('/api/blocks', requireAuth, wrap(async (req, res) => {
+  const rows = await db.all(`SELECT u.* FROM blocks b JOIN users u ON u.id = b.blocked_id WHERE b.blocker_id = ? ORDER BY b.created_at DESC`, [req.user.id]);
+  res.json({ users: await hydrateUsers(rows, req.user.id) });
+}));
 
-app.post('/api/reports', requireAuth, (req, res) => {
+app.post('/api/reports', requireAuth, wrap(async (req, res) => {
   const targetType = ['post', 'user', 'comment'].includes(req.body.targetType) ? req.body.targetType : 'post';
   const targetId = String(req.body.targetId || '').trim();
   const reason = String(req.body.reason || 'Inappropriate content').trim().slice(0, 80);
   const details = String(req.body.details || '').trim().slice(0, 500);
   if (!targetId) return res.status(400).json({ error: 'Missing report target.' });
-
   const id = generateId('rep_');
-  db.prepare(
-    `INSERT INTO reports (id, reporter_id, target_type, target_id, reason, details, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`
-  ).run(id, req.user.id, targetType, targetId, reason, details, Date.now());
-
-  // Notify owners & moderators
-  const staff = db.prepare(`SELECT id FROM users WHERE role IN ('owner', 'moderator')`).all();
+  await db.run(`INSERT INTO reports (id, reporter_id, target_type, target_id, reason, details, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?)`, [id, req.user.id, targetType, targetId, reason, details, Date.now()]);
+  const staff = await db.all(`SELECT id FROM users WHERE role IN ('owner', 'moderator')`);
   for (const s of staff) {
-    createNotification({
-      userId: s.id,
-      actorId: req.user.id,
-      type: 'report',
-      entityType: 'admin',
-      entityId: id,
-      message: `New ${targetType} report: ${reason}`,
-    });
+    await createNotification({ userId: s.id, actorId: req.user.id, type: 'report', entityType: 'admin', entityId: id, message: `New ${targetType} report: ${reason}` });
   }
   res.status(201).json({ ok: true, id });
-});
+}));
 
-// -------------------- PUBLIC SITE SETTINGS & SEO --------------------
-app.get('/api/settings', (_req, res) => {
-  const rows = db.prepare(`SELECT key, value FROM site_settings`).all();
-  const settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  res.json({ settings });
-});
+// -------------------- SETTINGS & SEO --------------------
+app.get('/api/settings', wrap(async (_req, res) => {
+  const rows = await db.all(`SELECT key, value FROM site_settings`);
+  res.json({ settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
+}));
 
-app.get('/sitemap.xml', (req, res) => {
-  const origin = process.env.PUBLIC_URL
-    ? process.env.PUBLIC_URL.replace(/\/$/, '')
-    : `${req.protocol}://${req.get('host')}`;
-  const comms = db.prepare(`SELECT slug, created_at FROM communities ORDER BY created_at DESC LIMIT 200`).all();
-  const posts = db.prepare(`SELECT id, created_at FROM posts ORDER BY created_at DESC LIMIT 500`).all();
+app.get('/sitemap.xml', wrap(async (req, res) => {
+  const origin = process.env.PUBLIC_URL ? process.env.PUBLIC_URL.replace(/\/$/, '') : `${req.protocol}://${req.get('host')}`;
+  const comms = await db.all(`SELECT slug, created_at FROM communities ORDER BY created_at DESC LIMIT 200`);
+  const posts = await db.all(`SELECT id, created_at FROM posts ORDER BY created_at DESC LIMIT 500`);
   const urls = [
     `<url><loc>${origin}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>`,
-    ...comms.map((c) => `<url><loc>${origin}/?community=${encodeURIComponent(c.slug)}</loc><lastmod>${new Date(c.created_at).toISOString()}</lastmod><priority>0.8</priority></url>`),
-    ...posts.map((p) => `<url><loc>${origin}/?post=${encodeURIComponent(p.id)}</loc><lastmod>${new Date(p.created_at).toISOString()}</lastmod><priority>0.7</priority></url>`),
+    ...comms.map((c) => `<url><loc>${origin}/?community=${encodeURIComponent(c.slug)}</loc><lastmod>${new Date(num(c.created_at)).toISOString()}</lastmod><priority>0.8</priority></url>`),
+    ...posts.map((p) => `<url><loc>${origin}/?post=${encodeURIComponent(p.id)}</loc><lastmod>${new Date(num(p.created_at)).toISOString()}</lastmod><priority>0.7</priority></url>`),
   ];
   res.setHeader('Content-Type', 'application/xml; charset=utf-8');
   res.send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.join('')}</urlset>`);
-});
+}));
 
 // -------------------- OWNER / MODERATOR CONSOLE --------------------
-app.get('/api/admin/overview', requireStaff, (_req, res) => {
+app.get('/api/admin/overview', requireStaff, wrap(async (_req, res) => {
   const stats = {
-    users: db.prepare(`SELECT COUNT(*) as cnt FROM users`).get().cnt,
-    posts: db.prepare(`SELECT COUNT(*) as cnt FROM posts`).get().cnt,
-    communities: db.prepare(`SELECT COUNT(*) as cnt FROM communities`).get().cnt,
-    groups: db.prepare(`SELECT COUNT(*) as cnt FROM conversations WHERE kind = 'group'`).get().cnt,
-    messages: db.prepare(`SELECT COUNT(*) as cnt FROM messages`).get().cnt,
-    openReports: db.prepare(`SELECT COUNT(*) as cnt FROM reports WHERE status = 'open'`).get().cnt,
+    users: num((await db.get(`SELECT COUNT(*) as cnt FROM users`))?.cnt),
+    posts: num((await db.get(`SELECT COUNT(*) as cnt FROM posts`))?.cnt),
+    communities: num((await db.get(`SELECT COUNT(*) as cnt FROM communities`))?.cnt),
+    groups: num((await db.get(`SELECT COUNT(*) as cnt FROM conversations WHERE kind = 'group'`))?.cnt),
+    messages: num((await db.get(`SELECT COUNT(*) as cnt FROM messages`))?.cnt),
+    openReports: num((await db.get(`SELECT COUNT(*) as cnt FROM reports WHERE status = 'open'`))?.cnt),
   };
-  const announcement = db.prepare(`SELECT value FROM site_settings WHERE key = 'announcement'`).get()?.value || '';
+  const announcement = (await db.get(`SELECT value FROM site_settings WHERE key = 'announcement'`))?.value || '';
   res.json({ stats, announcement });
-});
+}));
 
-app.get('/api/admin/users', requireStaff, (req, res) => {
+app.get('/api/admin/users', requireStaff, wrap(async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
   let sql = `SELECT * FROM users`;
   const params = [];
-  if (q) {
-    sql += ` WHERE lower(username) LIKE ? OR lower(display_name) LIKE ? OR lower(email) LIKE ?`;
-    params.push(`%${q}%`, `%${q}%`, `%${q}%`);
-  }
+  if (q) { sql += ` WHERE lower(username) LIKE ? OR lower(display_name) LIKE ? OR lower(email) LIKE ?`; params.push(`%${q}%`, `%${q}%`, `%${q}%`); }
   sql += ` ORDER BY created_at ASC LIMIT 200`;
-  res.json({ users: hydrateUsers(db.prepare(sql).all(...params), req.user.id) });
-});
+  res.json({ users: await hydrateUsers(await db.all(sql, params), req.user.id) });
+}));
 
-app.post('/api/admin/users/:id/ban', requireStaff, (req, res) => {
-  const target = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.params.id);
+app.post('/api/admin/users/:id/ban', requireStaff, wrap(async (req, res) => {
+  const target = await db.get(`SELECT * FROM users WHERE id = ?`, [req.params.id]);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   if (target.role === 'owner') return res.status(403).json({ error: 'The owner account cannot be suspended.' });
-  const next = target.is_banned ? 0 : 1;
-  db.prepare(`UPDATE users SET is_banned = ? WHERE id = ?`).run(next, target.id);
-  if (next === 1) db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(target.id);
-  res.json({ user: hydrateUsers([db.prepare(`SELECT * FROM users WHERE id = ?`).get(target.id)], req.user.id)[0] });
-});
+  const next = num(target.is_banned) ? 0 : 1;
+  await db.run(`UPDATE users SET is_banned = ? WHERE id = ?`, [next, target.id]);
+  if (next === 1) await db.run(`DELETE FROM sessions WHERE user_id = ?`, [target.id]);
+  res.json({ user: (await hydrateUsers([await db.get(`SELECT * FROM users WHERE id = ?`, [target.id])], req.user.id))[0] });
+}));
 
-app.post('/api/admin/users/:id/role', requireOwner, (req, res) => {
-  const target = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.params.id);
+app.post('/api/admin/users/:id/role', requireOwner, wrap(async (req, res) => {
+  const target = await db.get(`SELECT * FROM users WHERE id = ?`, [req.params.id]);
   if (!target) return res.status(404).json({ error: 'User not found.' });
   if (target.role === 'owner') return res.status(400).json({ error: 'Owner role cannot be changed.' });
   const role = req.body.role === 'moderator' ? 'moderator' : 'user';
-  db.prepare(`UPDATE users SET role = ? WHERE id = ?`).run(role, target.id);
-  res.json({ user: hydrateUsers([db.prepare(`SELECT * FROM users WHERE id = ?`).get(target.id)], req.user.id)[0] });
-});
+  await db.run(`UPDATE users SET role = ? WHERE id = ?`, [role, target.id]);
+  res.json({ user: (await hydrateUsers([await db.get(`SELECT * FROM users WHERE id = ?`, [target.id])], req.user.id))[0] });
+}));
 
-app.get('/api/admin/reports', requireStaff, (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT r.*, u.username as reporter_username, u.display_name as reporter_display_name
-       FROM reports r
-       JOIN users u ON u.id = r.reporter_id
-       ORDER BY (CASE r.status WHEN 'open' THEN 0 ELSE 1 END), r.created_at DESC
-       LIMIT 100`
-    )
-    .all();
-
-  const reports = rows.map((r) => {
+app.get('/api/admin/reports', requireStaff, wrap(async (_req, res) => {
+  const rows = await db.all(
+    `SELECT r.*, u.username as reporter_username, u.display_name as reporter_display_name
+     FROM reports r JOIN users u ON u.id = r.reporter_id
+     ORDER BY (CASE r.status WHEN 'open' THEN 0 ELSE 1 END), r.created_at DESC LIMIT 100`
+  );
+  const reports = [];
+  for (const r of rows) {
     let preview = '';
     if (r.target_type === 'post') {
-      const p = db.prepare(`SELECT title, body FROM posts WHERE id = ?`).get(r.target_id);
+      const p = await db.get(`SELECT title, body FROM posts WHERE id = ?`, [r.target_id]);
       preview = p ? (p.title || p.body).slice(0, 140) : '[Deleted post]';
     } else if (r.target_type === 'user') {
-      const tu = db.prepare(`SELECT username, display_name FROM users WHERE id = ?`).get(r.target_id);
+      const tu = await db.get(`SELECT username, display_name FROM users WHERE id = ?`, [r.target_id]);
       preview = tu ? `${tu.display_name} (@${tu.username})` : '[Deleted user]';
     } else if (r.target_type === 'comment') {
-      const cm = db.prepare(`SELECT body FROM comments WHERE id = ?`).get(r.target_id);
+      const cm = await db.get(`SELECT body FROM comments WHERE id = ?`, [r.target_id]);
       preview = cm ? cm.body.slice(0, 140) : '[Deleted comment]';
     }
-    return {
-      id: r.id,
-      targetType: r.target_type,
-      targetId: r.target_id,
-      reason: r.reason,
-      details: r.details,
-      status: r.status,
-      preview,
-      createdAt: r.created_at,
+    reports.push({
+      id: r.id, targetType: r.target_type, targetId: r.target_id, reason: r.reason,
+      details: r.details, status: r.status, preview, createdAt: num(r.created_at),
       reporter: { username: r.reporter_username, displayName: r.reporter_display_name },
-    };
-  });
+    });
+  }
   res.json({ reports });
-});
+}));
 
-app.patch('/api/admin/reports/:id', requireStaff, (req, res) => {
+app.patch('/api/admin/reports/:id', requireStaff, wrap(async (req, res) => {
   const status = ['resolved', 'dismissed', 'open'].includes(req.body.status) ? req.body.status : 'resolved';
-  db.prepare(`UPDATE reports SET status = ?, reviewed_by = ? WHERE id = ?`).run(status, req.user.id, req.params.id);
+  await db.run(`UPDATE reports SET status = ?, reviewed_by = ? WHERE id = ?`, [status, req.user.id, req.params.id]);
   if (req.body.deleteTarget) {
-    const rep = db.prepare(`SELECT target_type, target_id FROM reports WHERE id = ?`).get(req.params.id);
-    if (rep?.target_type === 'post') db.prepare(`DELETE FROM posts WHERE id = ?`).run(rep.target_id);
-    if (rep?.target_type === 'comment') db.prepare(`DELETE FROM comments WHERE id = ?`).run(rep.target_id);
+    const rep = await db.get(`SELECT target_type, target_id FROM reports WHERE id = ?`, [req.params.id]);
+    if (rep?.target_type === 'post') await db.run(`DELETE FROM posts WHERE id = ?`, [rep.target_id]);
+    if (rep?.target_type === 'comment') await db.run(`DELETE FROM comments WHERE id = ?`, [rep.target_id]);
   }
   res.json({ ok: true });
-});
+}));
 
-app.patch('/api/admin/settings', requireOwner, (req, res) => {
+app.patch('/api/admin/settings', requireOwner, wrap(async (req, res) => {
   const announcement = String(req.body.announcement ?? '').trim().slice(0, 280);
-  db.prepare(
+  await db.run(
     `INSERT INTO site_settings (key, value) VALUES ('announcement', ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-  ).run(announcement);
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [announcement]
+  );
   res.json({ announcement });
-});
+}));
 
 // -------------------- DISCOVER --------------------
-app.get('/api/discover', (req, res) => {
-  const viewer = getCurrentUser(req);
-  const hotDebatesRows = db
-    .prepare(
-      `${BASE_POST_SELECT}
-       WHERE p.tone IN ('critical', 'question')
-       ORDER BY ((SELECT COUNT(*) FROM comments cm WHERE cm.post_id = p.id) * 3 + (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id)) DESC, p.created_at DESC
-       LIMIT 3`
-    )
-    .all();
-
-  const audioRows = db
-    .prepare(
-      `${BASE_POST_SELECT}
-       WHERE EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'audio')
-       ORDER BY p.created_at DESC
-       LIMIT 4`
-    )
-    .all();
-
-  const topCommRows = db
-    .prepare(
-      `SELECT c.*, (SELECT COUNT(*) FROM community_members cm WHERE cm.community_id = c.id) as mc
-       FROM communities c ORDER BY mc DESC, c.created_at DESC LIMIT 4`
-    )
-    .all();
-
-  const trendingTags = db
-    .prepare(`SELECT tag, COUNT(*) as count FROM post_hashtags GROUP BY tag ORDER BY count DESC LIMIT 8`)
-    .all();
-
-  const suggestedUsersRows = db
-    .prepare(`SELECT * FROM users ${viewer ? 'WHERE id != ?' : ''} ORDER BY created_at DESC LIMIT 4`)
-    .all(...(viewer ? [viewer.id] : []));
+app.get('/api/discover', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const hotDebatesRows = await db.all(
+    `${BASE_POST_SELECT} WHERE p.tone IN ('critical', 'question')
+     ORDER BY ((SELECT COUNT(*) FROM comments cm WHERE cm.post_id = p.id) * 3 + (SELECT COUNT(*) FROM post_reactions r WHERE r.post_id = p.id)) DESC, p.created_at DESC LIMIT 3`
+  );
+  const audioRows = await db.all(
+    `${BASE_POST_SELECT} WHERE EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'audio')
+     ORDER BY p.created_at DESC LIMIT 4`
+  );
+  const topCommRows = await db.all(
+    `SELECT c.*, (SELECT COUNT(*) FROM community_members cm WHERE cm.community_id = c.id) as mc
+     FROM communities c ORDER BY mc DESC, c.created_at DESC LIMIT 4`
+  );
+  const trendingTags = (await db.all(`SELECT tag, COUNT(*) as count FROM post_hashtags GROUP BY tag ORDER BY count DESC LIMIT 8`))
+    .map((t) => ({ tag: t.tag, count: num(t.count) }));
+  const suggestedUsersRows = await db.all(
+    `SELECT * FROM users ${viewer ? 'WHERE id != ?' : ''} ORDER BY created_at DESC LIMIT 4`,
+    viewer ? [viewer.id] : []
+  );
 
   res.json({
-    hotDebates: hydratePosts(hotDebatesRows, viewer?.id || null),
-    audioHighlights: hydratePosts(audioRows, viewer?.id || null),
-    topCommunities: hydrateCommunities(topCommRows, viewer?.id || null),
+    hotDebates: await hydratePosts(hotDebatesRows, viewer?.id || null),
+    audioHighlights: await hydratePosts(audioRows, viewer?.id || null),
+    topCommunities: await hydrateCommunities(topCommRows, viewer?.id || null),
     trendingTags,
-    suggestedUsers: hydrateUsers(suggestedUsersRows, viewer?.id || null),
+    suggestedUsers: await hydrateUsers(suggestedUsersRows, viewer?.id || null),
   });
-});
+}));
 
 app.use((err, _req, res, _next) => {
   console.error('Server error:', err.message);
@@ -1666,6 +1392,15 @@ if (fs.existsSync(DIST_DIR)) {
   });
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Logiveil server running at http://localhost:${PORT}`);
+async function start() {
+  await initSchema();
+  if (isCloudStorage) await ensureStorageBucket();
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Logiveil server running at http://localhost:${PORT} (DB: ${isPostgres ? 'PostgreSQL' : 'SQLite'}, Media: ${isCloudStorage ? 'Supabase Storage' : 'Local'})`);
+  });
+}
+
+start().catch((err) => {
+  console.error('Failed to start Logiveil server:', err);
+  process.exit(1);
 });

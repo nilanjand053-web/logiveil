@@ -1,20 +1,90 @@
-import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dbPath = path.join(__dirname, 'logiveil.db');
-export const UPLOADS_DIR = path.join(__dirname, 'uploads');
 export const SEED_MEDIA_DIR = path.join(__dirname, 'seed-media');
-
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+export const UPLOADS_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(SEED_MEDIA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-export const db = new DatabaseSync(dbPath);
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+export const DATABASE_URL = process.env.DATABASE_URL || '';
+export const isPostgres = Boolean(DATABASE_URL && /^postgres(ql)?:\/\//i.test(DATABASE_URL));
+
+let pgPool = null;
+let sqliteDb = null;
+
+// Convert SQLite-style `?` placeholders to PostgreSQL `$1, $2, ...` outside quoted strings
+function toPgSql(sql) {
+  let out = '';
+  let idx = 1;
+  let inSingle = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && sql[i - 1] !== '\\') {
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '?' && !inSingle) {
+      out += `$${idx++}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export async function connectDb() {
+  if (isPostgres) {
+    const { default: pg } = await import('pg');
+    const isLocal = /localhost|127\.0\.0\.1/i.test(DATABASE_URL);
+    pgPool = new pg.Pool({
+      connectionString: DATABASE_URL,
+      ssl: isLocal ? false : { rejectUnauthorized: false },
+      max: 10,
+    });
+    await pgPool.query('SELECT 1');
+    console.log('Connected to PostgreSQL (permanent cloud storage)');
+  } else {
+    const { DatabaseSync } = await import('node:sqlite');
+    const dbPath = path.join(__dirname, 'logiveil.db');
+    sqliteDb = new DatabaseSync(dbPath);
+    sqliteDb.exec('PRAGMA journal_mode = WAL;');
+    sqliteDb.exec('PRAGMA foreign_keys = ON;');
+    console.log('Connected to local SQLite:', dbPath);
+  }
+}
+
+export const db = {
+  async get(sql, params = []) {
+    if (isPostgres) {
+      const res = await pgPool.query(toPgSql(sql), params);
+      return res.rows[0] || undefined;
+    }
+    return sqliteDb.prepare(sql).get(...params);
+  },
+  async all(sql, params = []) {
+    if (isPostgres) {
+      const res = await pgPool.query(toPgSql(sql), params);
+      return res.rows;
+    }
+    return sqliteDb.prepare(sql).all(...params);
+  },
+  async run(sql, params = []) {
+    if (isPostgres) {
+      const res = await pgPool.query(toPgSql(sql), params);
+      return { changes: res.rowCount || 0 };
+    }
+    return sqliteDb.prepare(sql).run(...params);
+  },
+  async exec(sql) {
+    if (isPostgres) {
+      await pgPool.query(sql);
+      return;
+    }
+    sqliteDb.exec(sql);
+  },
+};
 
 export function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -39,8 +109,12 @@ export function generateInviteCode() {
   return crypto.randomBytes(4).toString('hex').toUpperCase();
 }
 
-export function initSchema() {
-  db.exec(`
+export async function initSchema() {
+  await connectDb();
+  const intType = isPostgres ? 'BIGINT' : 'INTEGER';
+  const floatType = isPostgres ? 'DOUBLE PRECISION' : 'REAL';
+
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT UNIQUE NOT NULL,
@@ -53,23 +127,23 @@ export function initSchema() {
       avatar_color TEXT NOT NULL DEFAULT '#7C3AED',
       avatar_url TEXT,
       banner_url TEXT,
-      role TEXT NOT NULL DEFAULT 'user', -- 'owner' | 'moderator' | 'user'
+      role TEXT NOT NULL DEFAULT 'user',
       is_banned INTEGER DEFAULT 0,
-      created_at INTEGER NOT NULL
+      created_at ${intType} NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
       token TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
+      expires_at ${intType} NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS follows (
       follower_id TEXT NOT NULL,
       following_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (follower_id, following_id),
       FOREIGN KEY (follower_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (following_id) REFERENCES users(id) ON DELETE CASCADE
@@ -87,14 +161,14 @@ export function initSchema() {
       banner_url TEXT,
       rules_json TEXT DEFAULT '[]',
       creator_id TEXT,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS community_members (
       community_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      joined_at INTEGER NOT NULL,
+      joined_at ${intType} NOT NULL,
       PRIMARY KEY (community_id, user_id),
       FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -109,8 +183,8 @@ export function initSchema() {
       body TEXT NOT NULL,
       spoiler_note TEXT DEFAULT '',
       quote_post_id TEXT,
-      edited_at INTEGER,
-      created_at INTEGER NOT NULL,
+      edited_at ${intType},
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE SET NULL,
       FOREIGN KEY (quote_post_id) REFERENCES posts(id) ON DELETE SET NULL
@@ -126,11 +200,11 @@ export function initSchema() {
     CREATE TABLE IF NOT EXISTS post_media (
       id TEXT PRIMARY KEY,
       post_id TEXT NOT NULL,
-      kind TEXT NOT NULL, -- 'image' | 'audio'
+      kind TEXT NOT NULL,
       url TEXT NOT NULL,
       filename TEXT DEFAULT '',
       mime_type TEXT DEFAULT '',
-      duration_sec REAL DEFAULT 0,
+      duration_sec ${floatType} DEFAULT 0,
       waveform_json TEXT DEFAULT '[]',
       sort_order INTEGER DEFAULT 0,
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
@@ -140,7 +214,7 @@ export function initSchema() {
       post_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
       reaction TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (post_id, user_id, reaction),
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -149,7 +223,7 @@ export function initSchema() {
     CREATE TABLE IF NOT EXISTS bookmarks (
       post_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (post_id, user_id),
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -167,7 +241,7 @@ export function initSchema() {
       post_id TEXT NOT NULL,
       option_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (post_id, user_id),
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
       FOREIGN KEY (option_id) REFERENCES poll_options(id) ON DELETE CASCADE,
@@ -183,9 +257,9 @@ export function initSchema() {
       tone_tag TEXT DEFAULT '',
       image_url TEXT,
       audio_url TEXT,
-      audio_duration REAL DEFAULT 0,
+      audio_duration ${floatType} DEFAULT 0,
       audio_waveform_json TEXT DEFAULT '[]',
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
       FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (parent_id) REFERENCES comments(id) ON DELETE CASCADE
@@ -194,16 +268,15 @@ export function initSchema() {
     CREATE TABLE IF NOT EXISTS comment_likes (
       comment_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (comment_id, user_id),
       FOREIGN KEY (comment_id) REFERENCES comments(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
-    -- Direct messages & Groups (unified conversations model!)
     CREATE TABLE IF NOT EXISTS conversations (
       id TEXT PRIMARY KEY,
-      kind TEXT NOT NULL DEFAULT 'dm', -- 'dm' | 'group'
+      kind TEXT NOT NULL DEFAULT 'dm',
       name TEXT DEFAULT '',
       description TEXT DEFAULT '',
       icon TEXT DEFAULT '👥',
@@ -212,16 +285,16 @@ export function initSchema() {
       is_public INTEGER DEFAULT 0,
       invite_code TEXT UNIQUE,
       owner_id TEXT,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS conversation_members (
       conversation_id TEXT NOT NULL,
       user_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'member', -- 'owner' | 'admin' | 'member'
-      last_read_at INTEGER DEFAULT 0,
-      joined_at INTEGER NOT NULL,
+      role TEXT NOT NULL DEFAULT 'member',
+      last_read_at ${intType} DEFAULT 0,
+      joined_at ${intType} NOT NULL,
       PRIMARY KEY (conversation_id, user_id),
       FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -234,10 +307,10 @@ export function initSchema() {
       body TEXT DEFAULT '',
       image_url TEXT,
       audio_url TEXT,
-      audio_duration REAL DEFAULT 0,
+      audio_duration ${floatType} DEFAULT 0,
       audio_waveform_json TEXT DEFAULT '[]',
       reply_to_id TEXT,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
       FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (reply_to_id) REFERENCES messages(id) ON DELETE SET NULL
@@ -247,12 +320,12 @@ export function initSchema() {
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       actor_id TEXT,
-      type TEXT NOT NULL, -- 'react' | 'comment' | 'reply' | 'follow' | 'mention' | 'group_join' | 'quote'
-      entity_type TEXT DEFAULT '', -- 'post' | 'user' | 'conversation'
+      type TEXT NOT NULL,
+      entity_type TEXT DEFAULT '',
       entity_id TEXT DEFAULT '',
       message TEXT NOT NULL,
       is_read INTEGER DEFAULT 0,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
     );
@@ -260,7 +333,7 @@ export function initSchema() {
     CREATE TABLE IF NOT EXISTS blocks (
       blocker_id TEXT NOT NULL,
       blocked_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       PRIMARY KEY (blocker_id, blocked_id),
       FOREIGN KEY (blocker_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (blocked_id) REFERENCES users(id) ON DELETE CASCADE
@@ -269,13 +342,13 @@ export function initSchema() {
     CREATE TABLE IF NOT EXISTS reports (
       id TEXT PRIMARY KEY,
       reporter_id TEXT NOT NULL,
-      target_type TEXT NOT NULL, -- 'post' | 'user' | 'comment'
+      target_type TEXT NOT NULL,
       target_id TEXT NOT NULL,
       reason TEXT NOT NULL,
       details TEXT DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'open', -- 'open' | 'resolved' | 'dismissed'
+      status TEXT NOT NULL DEFAULT 'open',
       reviewed_by TEXT,
-      created_at INTEGER NOT NULL,
+      created_at ${intType} NOT NULL,
       FOREIGN KEY (reporter_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY (reviewed_by) REFERENCES users(id) ON DELETE SET NULL
     );
@@ -299,13 +372,17 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_blocks_blocker ON blocks(blocker_id);
   `);
 
-  // Safe migrations for existing databases
-  const userCols = db.prepare(`PRAGMA table_info(users)`).all().map((c) => c.name);
-  if (!userCols.includes('role')) db.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';`);
-  if (!userCols.includes('is_banned')) db.exec(`ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0;`);
+  // Safe migrations
+  if (isPostgres) {
+    await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user';`);
+    await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER DEFAULT 0;`);
+  } else {
+    const userCols = (await db.all(`PRAGMA table_info(users)`)).map((c) => c.name);
+    if (!userCols.includes('role')) await db.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';`);
+    if (!userCols.includes('is_banned')) await db.exec(`ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0;`);
+  }
 
-  // Ensure site announcement key exists
-  db.prepare(`INSERT OR IGNORE INTO site_settings (key, value) VALUES ('announcement', '')`).run();
+  await db.run(`INSERT INTO site_settings (key, value) VALUES ('announcement', '') ON CONFLICT (key) DO NOTHING`);
 }
 
 export function extractHashtags(text) {
@@ -318,14 +395,13 @@ export function extractMentions(text) {
   return [...new Set(matches.map((m) => m.slice(1).toLowerCase()))].slice(0, 10);
 }
 
-export function createNotification({ userId, actorId, type, entityType = '', entityId = '', message }) {
+export async function createNotification({ userId, actorId, type, entityType = '', entityId = '', message }) {
   if (!userId || userId === actorId) return;
   try {
-    db.prepare(
+    await db.run(
       `INSERT INTO notifications (id, user_id, actor_id, type, entity_type, entity_id, message, is_read, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`
-    ).run(generateId('n_'), userId, actorId || null, type, entityType, entityId, message, Date.now());
-  } catch {
-    // ignore duplicate/constraint failures on notifications
-  }
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      [generateId('n_'), userId, actorId || null, type, entityType, entityId, message, Date.now()]
+    );
+  } catch {}
 }
