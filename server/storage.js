@@ -15,14 +15,20 @@ export const isCloudStorage = Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY)
 
 let bucketEnsured = false;
 
+function storageHeaders(extra = {}) {
+  const headers = { apikey: SUPABASE_SERVICE_ROLE_KEY, ...extra };
+  // Modern sb_secret_ keys must ONLY be sent in apikey header (not Authorization Bearer)
+  if (SUPABASE_SERVICE_ROLE_KEY && !SUPABASE_SERVICE_ROLE_KEY.startsWith('sb_')) {
+    headers.Authorization = `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`;
+  }
+  return headers;
+}
+
 export async function ensureStorageBucket() {
   if (!isCloudStorage || bucketEnsured) return;
   try {
     const check = await fetch(`${SUPABASE_URL}/storage/v1/bucket/${SUPABASE_BUCKET}`, {
-      headers: {
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
-      },
+      headers: storageHeaders(),
     });
     if (check.ok) {
       bucketEnsured = true;
@@ -30,11 +36,7 @@ export async function ensureStorageBucket() {
     }
     await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
-        'Content-Type': 'application/json',
-      },
+      headers: storageHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         id: SUPABASE_BUCKET,
         name: SUPABASE_BUCKET,
@@ -59,12 +61,10 @@ export async function saveUploadedFile(file) {
     await ensureStorageBucket();
     const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${filename}`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-        apikey: SUPABASE_SERVICE_ROLE_KEY,
+      headers: storageHeaders({
         'Content-Type': file.mimetype || 'application/octet-stream',
         'x-upsert': 'true',
-      },
+      }),
       body: file.buffer,
     });
     if (!res.ok) {
@@ -93,10 +93,7 @@ export async function deleteUploadedUrl(url) {
       if (!objectPath) return;
       await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${objectPath}`, {
         method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
-          apikey: SUPABASE_SERVICE_ROLE_KEY,
-        },
+        headers: storageHeaders(),
       });
       return;
     }
