@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react';
-import { X, ImagePlus, Mic, BarChart3, ShieldAlert, Plus, Trash2 } from 'lucide-react';
+import { X, ImagePlus, Mic, BarChart3, ShieldAlert, Plus, Trash2, Film } from 'lucide-react';
 import { VoiceRecorder } from './VoiceRecorder.jsx';
 import { Avatar } from './Avatar.jsx';
 import { TONES, api } from '../lib/constants.js';
@@ -22,6 +22,7 @@ export function ComposerModal({
   const [title, setTitle] = useState(editPost?.title || defaultTitle || '');
   const [body, setBody] = useState(editPost?.body || defaultBody || '');
   const [images, setImages] = useState([]);
+  const [video, setVideo] = useState(null); // { file, previewUrl }
   const [showAudio, setShowAudio] = useState(openAudioInitially || defaultTone === 'audio');
   const [audio, setAudio] = useState(null);
   const [showPoll, setShowPoll] = useState(false);
@@ -31,6 +32,7 @@ export function ComposerModal({
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const imgInputRef = useRef(null);
+  const vidInputRef = useRef(null);
 
   const selectedTone = TONES.find((t) => t.id === tone) || TONES[0];
 
@@ -65,8 +67,8 @@ export function ComposerModal({
         return;
       }
 
-      if (!title.trim() && !body.trim() && images.length === 0 && !audio && !quotePost) {
-        setError('Write something or attach a photo or audio note first.');
+      if (!title.trim() && !body.trim() && images.length === 0 && !audio && !video && !quotePost) {
+        setError('Write something or attach a photo, video, or audio note first.');
         setSubmitting(false);
         return;
       }
@@ -79,6 +81,7 @@ export function ComposerModal({
       if (quotePost?.id) fd.append('quotePostId', quotePost.id);
       if (showSpoiler && spoilerNote.trim()) fd.append('spoilerNote', spoilerNote.trim());
       for (const item of images) fd.append('images', item.file);
+      if (video?.file) fd.append('video', video.file);
       if (audio?.file) {
         fd.append('audio', audio.file);
         fd.append('audioDuration', String(audio.duration || 0));
@@ -280,9 +283,52 @@ export function ComposerModal({
                 </div>
               )}
 
+              <input
+                ref={vidInputRef}
+                type="file"
+                accept="video/*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!f) return;
+                  if (f.size > 25 * 1024 * 1024) {
+                    setError('Video must be 25 MB or smaller.');
+                    return;
+                  }
+                  setError('');
+                  if (video?.previewUrl) URL.revokeObjectURL(video.previewUrl);
+                  setVideo({ file: f, previewUrl: URL.createObjectURL(f) });
+                }}
+              />
+
+              {video && (
+                <div className="field">
+                  <div style={{ position: 'relative', borderRadius: 14, overflow: 'hidden', border: '1px solid var(--border)', background: '#07070B' }}>
+                    <video src={video.previewUrl} controls playsInline style={{ width: '100%', maxHeight: 280, display: 'block' }} />
+                    <button
+                      type="button"
+                      className="preview-remove"
+                      onClick={() => { URL.revokeObjectURL(video.previewUrl); setVideo(null); }}
+                      aria-label="Remove video"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', paddingTop: 4 }}>
                 <button type="button" className="btn-secondary" disabled={images.length >= 4} onClick={() => imgInputRef.current?.click()}>
                   <ImagePlus size={15} /> Photos ({images.length}/4)
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => vidInputRef.current?.click()}
+                  style={video ? { borderColor: 'var(--blue)', color: 'var(--blue)' } : undefined}
+                >
+                  <Film size={15} /> {video ? 'Change Video' : 'Video'}
                 </button>
                 <button
                   type="button"

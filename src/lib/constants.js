@@ -5,6 +5,7 @@ export const TONES = [
   { id: 'funny', label: 'Funny', emoji: '😂', color: 'var(--tone-funny)', bg: 'var(--tone-funny-bg)', prompt: 'Drop the joke, chaotic anecdote, or petty complaint...' },
   { id: 'question', label: 'Question', emoji: '❓', color: 'var(--tone-question)', bg: 'var(--tone-question-bg)', prompt: 'Ask something that sparks wild or thoughtful answers...' },
   { id: 'audio', label: 'Voice Note', emoji: '🎙️', color: 'var(--tone-audio)', bg: 'var(--tone-audio-bg)', prompt: 'Add a quick note about what listeners are about to hear...' },
+  { id: 'video', label: 'Video', emoji: '🎬', color: 'var(--blue)', bg: 'var(--blue-soft)', prompt: 'Add a caption or context for your video clip...' },
 ];
 
 export const TONE_MAP = Object.fromEntries(TONES.map((t) => [t.id, t]));

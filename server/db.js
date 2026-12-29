@@ -360,6 +360,30 @@ export async function initSchema() {
       value TEXT DEFAULT ''
     );
 
+    CREATE TABLE IF NOT EXISTS stories (
+      id TEXT PRIMARY KEY,
+      author_id TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'text', -- 'text' | 'image' | 'video'
+      media_url TEXT,
+      caption TEXT DEFAULT '',
+      bg_style TEXT DEFAULT 'purple-blue',
+      expires_at ${intType} NOT NULL,
+      created_at ${intType} NOT NULL,
+      FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS story_views (
+      story_id TEXT NOT NULL,
+      viewer_id TEXT NOT NULL,
+      viewed_at ${intType} NOT NULL,
+      PRIMARY KEY (story_id, viewer_id),
+      FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+      FOREIGN KEY (viewer_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_stories_expires ON stories(expires_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_stories_author ON stories(author_id);
+
     CREATE INDEX IF NOT EXISTS idx_posts_community ON posts(community_id);
     CREATE INDEX IF NOT EXISTS idx_posts_created ON posts(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id);

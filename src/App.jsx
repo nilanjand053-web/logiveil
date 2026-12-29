@@ -46,6 +46,7 @@ import { AdminView } from './components/AdminView.jsx';
 import { ReportModal } from './components/ReportModal.jsx';
 import { LegalModal } from './components/LegalModal.jsx';
 import { ShareCardModal } from './components/ShareCardModal.jsx';
+import { StoriesBar } from './components/StoriesBar.jsx';
 import { api, TONES, COMMUNITY_CATEGORIES, formatDuration, getDailyPrompt } from './lib/constants.js';
 
 function MiniAudioBar() {
@@ -307,6 +308,18 @@ function LogiveilApp() {
     } catch (err) {
       showToast(err.message);
     }
+  };
+
+  const replyToStoryDm = async (targetUserId, text) => {
+    if (!user) return requireAuth();
+    const convRes = await api('/api/conversations/dm', {
+      method: 'POST',
+      body: JSON.stringify({ userId: targetUserId }),
+    });
+    const fd = new FormData();
+    fd.append('body', `📖 Story reply: ${text}`);
+    await api(`/api/conversations/${convRes.conversation.id}/messages`, { method: 'POST', body: fd });
+    refreshBadges();
   };
 
   // Capture ?ref=CODE invite referral links + PWA install prompt
@@ -798,6 +811,14 @@ function LogiveilApp() {
               )}
             </div>
 
+            <StoriesBar
+              currentUser={user}
+              onAuthRequired={requireAuth}
+              onOpenProfile={openProfile}
+              onReplyDm={replyToStoryDm}
+              showToast={showToast}
+            />
+
             <div className="daily-prompt-card">
               <div className="daily-prompt-top">
                 <span className="daily-prompt-badge">🔥 Daily Prompt</span>
@@ -837,6 +858,9 @@ function LogiveilApp() {
                 </button>
                 <button type="button" className="qc-chip" onClick={() => openComposer({ tone: 'story' })}>
                   <ImagePlus size={13} style={{ color: 'var(--blue)' }} /> Photo
+                </button>
+                <button type="button" className="qc-chip" onClick={() => openComposer({ tone: 'video' })}>
+                  🎬 Video
                 </button>
               </div>
             </div>

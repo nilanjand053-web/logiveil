@@ -29,6 +29,7 @@ export function PostCard({
 
   const tone = TONE_MAP[post.tone] || TONE_MAP.thought;
   const images = (post.media || []).filter((m) => m.kind === 'image');
+  const videos = (post.media || []).filter((m) => m.kind === 'video');
   const audios = (post.media || []).filter((m) => m.kind === 'audio');
   const isOwner = currentUser && currentUser.id === post.author.id;
   const canDelete = isOwner || (currentUser && (currentUser.role === 'owner' || currentUser.role === 'moderator'));
@@ -133,6 +134,12 @@ export function PostCard({
               ))}
             </div>
           )}
+
+          {videos.map((vid) => (
+            <div key={vid.id} className="post-video-wrap" onClick={(e) => e.stopPropagation()}>
+              <video src={vid.url} className="post-video" controls playsInline preload="metadata" />
+            </div>
+          ))}
 
           {audios.map((aud) => (
             <WaveformPlayer

@@ -205,8 +205,12 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: 8 },
   fileFilter: (_req, file, cb) => {
-    if (!file.mimetype.startsWith('image/') && !file.mimetype.startsWith('audio/')) {
-      return cb(new Error('Only image and audio files are supported.'));
+    if (
+      !file.mimetype.startsWith('image/') &&
+      !file.mimetype.startsWith('audio/') &&
+      !file.mimetype.startsWith('video/')
+    ) {
+      return cb(new Error('Only image, audio, and video files are supported.'));
     }
     cb(null, true);
   },
@@ -752,6 +756,7 @@ app.get('/api/posts', wrap(async (req, res) => {
   const params = [];
 
   if (tone === 'audio-only') sql += ` AND (p.tone = 'audio' OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'audio'))`;
+  else if (tone === 'video-only') sql += ` AND (p.tone = 'video' OR EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id AND m.kind = 'video'))`;
   else if (tone && tone !== 'all') { sql += ` AND p.tone = ?`; params.push(String(tone)); }
   if (mediaOnly === '1') sql += ` AND EXISTS (SELECT 1 FROM post_media m WHERE m.post_id = p.id)`;
   if (community) { sql += ` AND (c.slug = ? OR c.id = ?)`; params.push(String(community), String(community)); }
@@ -799,14 +804,14 @@ app.get('/api/posts/:id', wrap(async (req, res) => {
 app.post(
   '/api/posts',
   requireAuth,
-  upload.fields([{ name: 'images', maxCount: 4 }, { name: 'audio', maxCount: 1 }]),
+  upload.fields([{ name: 'images', maxCount: 4 }, { name: 'audio', maxCount: 1 }, { name: 'video', maxCount: 1 }]),
   wrap(async (req, res) => {
     const communityIdRaw = String(req.body.communityId || '').trim();
     const comm = communityIdRaw
       ? await db.get(`SELECT * FROM communities WHERE id = ? OR slug = ?`, [communityIdRaw, communityIdRaw])
       : null;
 
-    const allowedTones = ['thought', 'story', 'critical', 'funny', 'question', 'audio'];
+    const allowedTones = ['thought', 'story', 'critical', 'funny', 'question', 'audio', 'video'];
     const tone = allowedTones.includes(req.body.tone) ? req.body.tone : 'thought';
     const title = String(req.body.title || '').trim().slice(0, 140);
     const body = String(req.body.body || '').trim().slice(0, 5000);
@@ -816,8 +821,9 @@ app.post(
 
     const imageFiles = req.files?.images || [];
     const audioFiles = req.files?.audio || [];
-    if (!body && !title && imageFiles.length === 0 && audioFiles.length === 0 && !quoted) {
-      return res.status(400).json({ error: 'Write something or attach a photo or audio note before posting.' });
+    const videoFiles = req.files?.video || [];
+    if (!body && !title && imageFiles.length === 0 && audioFiles.length === 0 && videoFiles.length === 0 && !quoted) {
+      return res.status(400).json({ error: 'Write something or attach a photo, video, or audio note before posting.' });
     }
 
     const postId = generateId('p_');
@@ -850,6 +856,15 @@ app.post(
         `INSERT INTO post_media (id, post_id, kind, url, filename, mime_type, duration_sec, waveform_json, sort_order)
          VALUES (?, ?, 'audio', ?, ?, ?, ?, ?, ?)`,
         [generateId('m_'), postId, saved.url, audio.originalname || 'voice-note', audio.mimetype, Number(req.body.audioDuration) || 0, parseWaveform(req.body.audioWaveform, 48), sort++]
+      );
+    }
+    if (videoFiles.length > 0) {
+      const vid = videoFiles[0];
+      const saved = await saveUploadedFile(vid);
+      await db.run(
+        `INSERT INTO post_media (id, post_id, kind, url, filename, mime_type, duration_sec, waveform_json, sort_order)
+         VALUES (?, ?, 'video', ?, ?, ?, ?, '[]', ?)`,
+        [generateId('m_'), postId, saved.url, vid.originalname || 'video.mp4', vid.mimetype, Number(req.body.videoDuration) || 0, sort++]
       );
     }
 
@@ -1398,6 +1413,131 @@ app.patch('/api/admin/settings', requireOwner, wrap(async (req, res) => {
     out.dailyPrompt = dailyPrompt;
   }
   res.json(out);
+}));
+
+// -------------------- 24-HOUR STORIES --------------------
+app.get('/api/stories', wrap(async (req, res) => {
+  const viewer = await getCurrentUser(req);
+  const now = Date.now();
+  const rows = await db.all(
+    `SELECT s.*,
+       u.username as author_username, u.display_name as author_display_name, u.avatar_color as author_avatar_color, u.avatar_url as author_avatar_url, u.role as author_role,
+       (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) as view_count
+     FROM stories s
+     JOIN users u ON u.id = s.author_id
+     WHERE s.expires_at > ? AND u.is_banned = 0
+     ${viewer ? 'AND NOT EXISTS (SELECT 1 FROM blocks bl WHERE bl.blocker_id = ? AND bl.blocked_id = s.author_id)' : ''}
+     ORDER BY s.created_at ASC`,
+    viewer ? [now, viewer.id] : [now]
+  );
+
+  const viewedSet = new Set();
+  if (viewer && rows.length) {
+    const ids = rows.map((r) => r.id);
+    const ph = ids.map(() => '?').join(',');
+    const vRows = await db.all(`SELECT story_id FROM story_views WHERE viewer_id = ? AND story_id IN (${ph})`, [viewer.id, ...ids]);
+    for (const v of vRows) viewedSet.add(v.story_id);
+  }
+
+  // Group by author
+  const groupMap = new Map();
+  for (const r of rows) {
+    if (!groupMap.has(r.author_id)) {
+      groupMap.set(r.author_id, {
+        author: {
+          id: r.author_id,
+          username: r.author_username,
+          displayName: r.author_display_name,
+          avatarColor: r.author_avatar_color,
+          avatarUrl: r.author_avatar_url || null,
+          role: r.author_role || 'user',
+        },
+        stories: [],
+        hasUnseen: false,
+      });
+    }
+    const viewed = viewedSet.has(r.id);
+    const grp = groupMap.get(r.author_id);
+    grp.stories.push({
+      id: r.id,
+      kind: r.kind,
+      mediaUrl: r.media_url || null,
+      caption: r.caption || '',
+      bgStyle: r.bg_style || 'purple-blue',
+      viewCount: num(r.view_count),
+      viewed,
+      expiresAt: num(r.expires_at),
+      createdAt: num(r.created_at),
+    });
+    if (!viewed) grp.hasUnseen = true;
+  }
+
+  const groups = [...groupMap.values()];
+  // Sort: current user first, then unseen, then most recent
+  groups.sort((a, b) => {
+    if (viewer) {
+      if (a.author.id === viewer.id) return -1;
+      if (b.author.id === viewer.id) return 1;
+    }
+    if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+    const aLast = a.stories[a.stories.length - 1]?.createdAt || 0;
+    const bLast = b.stories[b.stories.length - 1]?.createdAt || 0;
+    return bLast - aLast;
+  });
+
+  res.json({ storyGroups: groups });
+}));
+
+app.post('/api/stories', requireAuth, upload.single('media'), wrap(async (req, res) => {
+  const caption = String(req.body.caption || '').trim().slice(0, 320);
+  const bgStyle = String(req.body.bgStyle || 'purple-blue').slice(0, 40);
+  let kind = 'text';
+  let mediaUrl = null;
+
+  if (req.file) {
+    kind = req.file.mimetype.startsWith('video/') ? 'video' : 'image';
+    const saved = await saveUploadedFile(req.file);
+    mediaUrl = saved.url;
+  } else if (!caption) {
+    return res.status(400).json({ error: 'Write a story caption or attach a photo/video.' });
+  }
+
+  const id = generateId('st_');
+  const now = Date.now();
+  const expiresAt = now + 24 * 60 * 60 * 1000; // 24 hours
+  await db.run(
+    `INSERT INTO stories (id, author_id, kind, media_url, caption, bg_style, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [id, req.user.id, kind, mediaUrl, caption, bgStyle, expiresAt, now]
+  );
+
+  res.status(201).json({
+    story: { id, kind, mediaUrl, caption, bgStyle, viewCount: 0, viewed: true, expiresAt, createdAt: now },
+  });
+}));
+
+app.post('/api/stories/:id/view', requireAuth, wrap(async (req, res) => {
+  const st = await db.get(`SELECT id, author_id FROM stories WHERE id = ?`, [req.params.id]);
+  if (!st) return res.status(404).json({ error: 'Story not found.' });
+  if (st.author_id !== req.user.id) {
+    await db.run(
+      `INSERT INTO story_views (story_id, viewer_id, viewed_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING`,
+      [st.id, req.user.id, Date.now()]
+    );
+  }
+  res.json({ ok: true });
+}));
+
+app.delete('/api/stories/:id', requireAuth, wrap(async (req, res) => {
+  const st = await db.get(`SELECT * FROM stories WHERE id = ?`, [req.params.id]);
+  if (!st) return res.status(404).json({ error: 'Story not found.' });
+  const isStaff = req.user.role === 'owner' || req.user.role === 'moderator';
+  if (st.author_id !== req.user.id && !isStaff) {
+    return res.status(403).json({ error: 'You can only delete your own stories.' });
+  }
+  if (st.media_url) await deleteUploadedUrl(st.media_url);
+  await db.run(`DELETE FROM stories WHERE id = ?`, [st.id]);
+  res.json({ ok: true });
 }));
 
 // -------------------- DISCOVER --------------------
