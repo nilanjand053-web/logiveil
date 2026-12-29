@@ -1,17 +1,117 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0B0917"/>
-      <stop offset="100%" stop-color="#171430"/>
+      <stop offset="0%" stop-color="#060511"/>
+      <stop offset="50%" stop-color="#110D2B"/>
+      <stop offset="100%" stop-color="#091536"/>
     </linearGradient>
-    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+
+    <radialGradient id="aura" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#5B4BFF" stop-opacity="0.5"/>
+      <stop offset="48%" stop-color="#7C3AED" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#060511" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="wingBlue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="45%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+
+    <linearGradient id="wingBlueR" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="45%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+
+    <linearGradient id="wingPurple" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="52%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+
+    <linearGradient id="wingPurpleR" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="52%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+
+    <linearGradient id="bodyGrad" x1="40%" y1="0%" x2="60%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="28%" stop-color="#38BDF8"/>
+      <stop offset="65%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#4C1D95"/>
+    </linearGradient>
+
+    <linearGradient id="tailGrad" x1="50%" y1="0%" x2="50%" y2="100%">
       <stop offset="0%" stop-color="#7C3AED"/>
-      <stop offset="52%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#FF7A1A"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
     </linearGradient>
+
+    <linearGradient id="rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#7C3AED" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#C084FC" stop-opacity="0.62"/>
+    </linearGradient>
+
+    <filter id="glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="7" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
   </defs>
+
+  <!-- Rounded Tile Background -->
   <rect width="512" height="512" rx="112" fill="url(#bg)"/>
-  <rect x="64" y="64" width="384" height="384" rx="88" fill="url(#brand)"/>
-  <path d="M174 150 H232 V312 H346 V362 H174 Z" fill="#FFFFFF"/>
-  <circle cx="328" cy="186" r="28" fill="#FFFFFF" opacity="0.92"/>
+  <rect width="512" height="512" rx="112" fill="url(#aura)"/>
+  <rect x="4" y="4" width="504" height="504" rx="108" fill="none" stroke="url(#rim)" stroke-width="4" opacity="0.72"/>
+
+  <!-- Subtle outer emblem arc glow -->
+  <circle cx="256" cy="252" r="158" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.22"/>
+
+  <!-- Flowing Original Logiveil Phoenix -->
+  <g filter="url(#glow)" transform="translate(0, -2)">
+    <!-- LEFT WING: sweeping majestic crescent blades -->
+    <path d="M250 302 C210 278 148 228 96 106 C132 142 162 178 182 204 C162 160 148 118 142 74 C174 114 202 160 222 214 C230 238 238 264 250 286 Z" fill="url(#wingBlue)"/>
+    <path d="M248 314 C186 298 116 254 68 176 C112 202 152 224 188 242 C210 254 232 276 248 298 Z" fill="url(#wingPurple)" opacity="0.96"/>
+    <path d="M248 326 C188 326 130 298 86 246 C128 264 166 274 204 286 C222 292 238 306 248 318 Z" fill="url(#wingBlue)" opacity="0.9"/>
+    <path d="M246 336 C198 346 152 332 118 300 C154 310 188 314 218 320 Z" fill="#6D28D9" opacity="0.85"/>
+
+    <!-- RIGHT WING: soaring balanced mirror -->
+    <path d="M262 302 C302 278 364 228 416 106 C380 142 350 178 330 204 C350 160 364 118 370 74 C338 114 310 160 290 214 C282 238 274 264 262 286 Z" fill="url(#wingBlueR)"/>
+    <path d="M264 314 C326 298 396 254 444 176 C400 202 360 224 324 242 C302 254 280 276 264 298 Z" fill="url(#wingPurpleR)" opacity="0.96"/>
+    <path d="M264 326 C324 326 382 298 426 246 C384 264 346 274 308 286 C290 292 274 306 264 318 Z" fill="url(#wingBlueR)" opacity="0.9"/>
+    <path d="M266 336 C314 346 360 332 394 300 C358 310 324 314 294 320 Z" fill="#6D28D9" opacity="0.85"/>
+
+    <!-- Graceful curved tail plumes -->
+    <path d="M256 320 C240 356 226 392 182 442 C210 426 238 400 256 360 C274 400 302 426 330 442 C286 392 272 356 256 320 Z" fill="url(#wingPurple)" opacity="0.9"/>
+    <path d="M256 318 C242 368 232 414 256 468 C280 414 270 368 256 318 Z" fill="url(#tailGrad)"/>
+    <!-- Crisp inner tail vein -->
+    <path d="M256 346 C252 384 252 414 256 446 C260 414 260 384 256 346 Z" fill="#BAE6FD" opacity="0.72"/>
+
+    <!-- Flowing Continuous Neck, Proud Crest & Sleek Body -->
+    <path d="M256 340
+             C230 302 222 254 236 210
+             C244 184 240 160 228 140
+             C244 148 254 156 258 168
+             C254 144 246 126 234 108
+             C254 120 268 134 274 150
+             C278 138 282 128 294 120
+             C284 136 286 146 298 150
+             C284 154 276 164 272 178
+             C268 198 278 214 282 238
+             C290 278 278 310 256 340 Z"
+          fill="url(#bodyGrad)"/>
+
+    <!-- Inner wing-to-chest energy arcs (stylized ribbon highlight) -->
+    <path d="M244 294 C224 260 202 222 176 166 C206 206 230 244 246 278 Z" fill="#BAE6FD" opacity="0.78"/>
+    <path d="M268 294 C288 260 310 222 336 166 C306 206 282 244 266 278 Z" fill="#BAE6FD" opacity="0.78"/>
+
+    <!-- Sharp Minimal Chest Diamond (echoes "Logiveil" veil/prism) -->
+    <path d="M256 226 L269 258 L256 298 L243 258 Z" fill="#0B0920" opacity="0.45"/>
+    <path d="M256 236 L263 258 L256 284 L249 258 Z" fill="#E0F2FE" opacity="0.88"/>
+  </g>
 </svg>

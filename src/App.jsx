@@ -427,9 +427,7 @@ function LogiveilApp() {
       {/* Mobile Header */}
       <header className="mobile-topbar">
         <button type="button" className="brand" onClick={() => setView('home')}>
-          <span className="brand-mark" style={{ width: 34, height: 34 }}>
-            <MessageSquareText size={18} />
-          </span>
+          <img src="/icon.svg?v=2" alt="Logiveil" className="brand-mark-img" style={{ width: 34, height: 34 }} />
           <span className="brand-wordmark" style={{ fontSize: '1.35rem' }}>Logiveil</span>
         </button>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -474,9 +472,7 @@ function LogiveilApp() {
       <aside className="sidebar-left">
         <div className="brand-row">
           <button type="button" className="brand" onClick={() => { setView('home'); setToneFilter('all'); setActiveTag(''); }}>
-            <span className="brand-mark">
-              <MessageSquareText size={20} />
-            </span>
+            <img src="/icon.svg?v=2" alt="Logiveil" className="brand-mark-img" />
             <span>
               <span className="brand-wordmark">Logiveil</span>
               <span className="brand-tag">Thoughts · Stories · Voice</span>
