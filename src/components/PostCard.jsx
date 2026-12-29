@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { MessageCircle, Bookmark, Share2, Trash2, Eye, BarChart3, Repeat2, Pencil, Flag, Crown, Shield } from 'lucide-react';
+import { MessageCircle, Bookmark, Share2, Trash2, Eye, BarChart3, Repeat2, Pencil, Flag, Crown, Shield, Image as ImageIcon } from 'lucide-react';
 import { Avatar } from './Avatar.jsx';
 import { WaveformPlayer } from './WaveformPlayer.jsx';
 import { RichText } from './RichText.jsx';
@@ -20,6 +20,7 @@ export function PostCard({
   onQuote,
   onReport,
   onShare,
+  onShareCard,
   onOpenLightbox,
   compact = false,
 }) {
@@ -245,6 +246,11 @@ export function PostCard({
           <button type="button" className="icon-btn" aria-label="Share link" title="Copy link" onClick={() => onShare(post)}>
             <Share2 size={16} />
           </button>
+          {onShareCard && (
+            <button type="button" className="icon-btn" aria-label="Share as image card" title="Share as Story/Status image" onClick={() => onShareCard(post)}>
+              <ImageIcon size={16} />
+            </button>
+          )}
           {isOwner && onEdit && (
             <button type="button" className="icon-btn" title="Edit post" onClick={() => onEdit(post)}>
               <Pencil size={15} />

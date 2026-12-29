@@ -284,6 +284,7 @@ export function PostDetailModal({
   onDeletePost,
   onQuotePost,
   onShare,
+  onShareCard,
   onOpenLightbox,
   onCommentCountChange,
 }) {
@@ -414,6 +415,7 @@ export function PostDetailModal({
                 : undefined
             }
             onShare={onShare}
+            onShareCard={onShareCard}
             onOpenLightbox={onOpenLightbox}
           />
 

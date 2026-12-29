@@ -12,6 +12,7 @@ export function AuthModal({ initialMode = 'register', onClose, onSuccess }) {
   const [avatarColor, setAvatarColor] = useState(COLOR_SWATCHES[0]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const referralCode = typeof window !== 'undefined' ? localStorage.getItem('logiveil-ref') || '' : '';
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -22,8 +23,9 @@ export function AuthModal({ initialMode = 'register', onClose, onSuccess }) {
       const payload =
         mode === 'login'
           ? { username, password }
-          : { username, displayName, email, password, bio, avatarColor };
+          : { username, displayName, email, password, bio, avatarColor, referralCode };
       const data = await api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      if (mode === 'register' && referralCode) localStorage.removeItem('logiveil-ref');
       onSuccess(data.user);
     } catch (err) {
       setError(err.message);
@@ -63,6 +65,11 @@ export function AuthModal({ initialMode = 'register', onClose, onSuccess }) {
           </div>
 
           {error && <div className="error-banner">{error}</div>}
+          {mode === 'register' && referralCode && (
+            <div style={{ padding: '8px 12px', borderRadius: 10, background: 'var(--purple-soft)', border: '1px solid var(--purple)', fontSize: '0.8rem', fontWeight: 600, marginBottom: 12 }}>
+              🎉 Invite code <strong>{referralCode}</strong> applied!
+            </div>
+          )}
 
           <div className="field">
             <label className="field-label">{mode === 'login' ? 'Username or Email' : 'Username'}</label>

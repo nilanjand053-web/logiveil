@@ -31,6 +31,37 @@ export const COMMUNITY_CATEGORIES = [
 
 export const COLOR_SWATCHES = ['#7C3AED', '#2563EB', '#FF7A1A', '#181826', '#9333EA', '#0284C7', '#EA580C', '#4F46E5'];
 
+export const DAILY_PROMPTS = [
+  { tone: 'critical', text: "What's an unpopular opinion you'd defend in a 20-minute debate?" },
+  { tone: 'funny', text: 'What tiny everyday inconvenience instantly turns you into a villain?' },
+  { tone: 'story', text: "Tell a true story from your life that sounds completely fake." },
+  { tone: 'audio', text: 'Drop a 10-second voice note describing your week like a movie trailer.' },
+  { tone: 'question', text: 'If you could delete one overrated trend forever, which one goes first?' },
+  { tone: 'thought', text: 'What advice sounded useless when you were younger but hits hard now?' },
+  { tone: 'funny', text: "What's the weirdest reason you ever showed up somewhere late?" },
+  { tone: 'critical', text: 'Which movie or show does everyone praise that you secretly think is mid?' },
+  { tone: 'story', text: 'Tell us about a stranger who accidentally made your whole day better.' },
+  { tone: 'question', text: 'What food combination will you defend until the end of time?' },
+  { tone: 'thought', text: 'When was the last time you changed your mind about something important?' },
+  { tone: 'funny', text: "What's a rule you broke as a kid that still makes you laugh today?" },
+  { tone: 'audio', text: 'Drop a voice note sharing the song stuck in your head right now.' },
+  { tone: 'critical', text: 'Are smartphones making us funnier, smarter, or just more impatient?' },
+  { tone: 'story', text: 'Describe the most unexpected plot twist of your year so far.' },
+  { tone: 'question', text: 'What skill can someone learn in 30 days that changes their life?' },
+  { tone: 'thought', text: 'What keeps you awake at 2 AM — curiosity, excitement, or overthinking?' },
+  { tone: 'funny', text: 'Pitch the worst possible startup idea in one sentence.' },
+  { tone: 'critical', text: 'Hot take: what social norm should society politely retire?' },
+  { tone: 'story', text: 'What place in your city feels like a secret movie set?' },
+  { tone: 'question', text: 'Which fictional world would you survive the longest in—and why?' },
+];
+
+export function getDailyPrompt() {
+  const now = new Date();
+  const start = new Date(now.getFullYear(), 0, 0);
+  const dayOfYear = Math.floor((now - start) / 86400000);
+  return DAILY_PROMPTS[Math.abs(dayOfYear) % DAILY_PROMPTS.length];
+}
+
 export const ICON_CHOICES = ['💬', '🌙', '🔥', '📖', '😂', '🎙️', '✨', '🎬', '☕', '🎧', '🌿', '🧠', '🎨', '⚡', '🐾', '🌍'];
 
 export function formatRelativeTime(ts) {

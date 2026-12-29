@@ -80,7 +80,7 @@ async function getCurrentUser(req) {
   const token = cookies[SESSION_COOKIE] || (auth.startsWith('Bearer ') ? auth.slice(7).trim() : '');
   if (!token) return null;
   const row = await db.get(
-    `SELECT u.id, u.username, u.display_name, u.email, u.bio, u.location, u.website, u.avatar_color, u.avatar_url, u.banner_url, u.role, u.is_banned, u.created_at
+    `SELECT u.id, u.username, u.display_name, u.email, u.bio, u.location, u.website, u.avatar_color, u.avatar_url, u.banner_url, u.role, u.is_banned, u.referral_code, u.created_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.token = ? AND s.expires_at > ? AND u.is_banned = 0`,
@@ -148,6 +148,7 @@ function sanitizeUser(u, extra = {}) {
     bannerUrl: u.banner_url || null,
     role: u.role || 'user',
     isBanned: Boolean(num(u.is_banned)),
+    referralCode: u.referral_code || '',
     createdAt: num(u.created_at),
     ...extra,
   };
@@ -170,6 +171,7 @@ async function hydrateUsers(rows, viewerId) {
   const followers = await db.all(`SELECT following_id as uid, COUNT(*) as cnt FROM follows WHERE following_id IN (${ph}) GROUP BY following_id`, ids);
   const following = await db.all(`SELECT follower_id as uid, COUNT(*) as cnt FROM follows WHERE follower_id IN (${ph}) GROUP BY follower_id`, ids);
   const posts = await db.all(`SELECT author_id as uid, COUNT(*) as cnt FROM posts WHERE author_id IN (${ph}) GROUP BY author_id`, ids);
+  const referrals = await db.all(`SELECT referred_by as uid, COUNT(*) as cnt FROM users WHERE referred_by IN (${ph}) GROUP BY referred_by`, ids);
   const viewerFollows = viewerId
     ? await db.all(`SELECT following_id FROM follows WHERE follower_id = ? AND following_id IN (${ph})`, [viewerId, ...ids])
     : [];
@@ -180,6 +182,7 @@ async function hydrateUsers(rows, viewerId) {
   const flMap = new Map(followers.map((x) => [x.uid, num(x.cnt)]));
   const fgMap = new Map(following.map((x) => [x.uid, num(x.cnt)]));
   const pMap = new Map(posts.map((x) => [x.uid, num(x.cnt)]));
+  const refMap = new Map(referrals.map((x) => [x.uid, num(x.cnt)]));
   const vfSet = new Set(viewerFollows.map((x) => x.following_id));
   const vbSet = new Set(viewerBlocks.map((x) => x.blocked_id));
 
@@ -188,6 +191,7 @@ async function hydrateUsers(rows, viewerId) {
       followerCount: flMap.get(u.id) || 0,
       followingCount: fgMap.get(u.id) || 0,
       postCount: pMap.get(u.id) || 0,
+      referralCount: refMap.get(u.id) || 0,
       isFollowing: vfSet.has(u.id),
       isBlocked: vbSet.has(u.id),
     })
@@ -473,11 +477,31 @@ app.post('/api/auth/register', wrap(async (req, res) => {
   const now = Date.now();
   const countRow = await db.get(`SELECT COUNT(*) as cnt FROM users`);
   const role = num(countRow?.cnt) === 0 ? 'owner' : 'user';
+  const myRefCode = generateInviteCode();
+
+  let referredById = null;
+  const incomingRef = String(req.body.referralCode || '').trim().toUpperCase();
+  if (incomingRef) {
+    const inviter = await db.get(`SELECT id, display_name FROM users WHERE upper(referral_code) = ?`, [incomingRef]);
+    if (inviter) referredById = inviter.id;
+  }
+
   await db.run(
-    `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, role, is_banned, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-    [id, username, displayName, email, hashPassword(password), bio, avatarColor, role, now]
+    `INSERT INTO users (id, username, display_name, email, password_hash, bio, avatar_color, role, is_banned, referral_code, referred_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+    [id, username, displayName, email, hashPassword(password), bio, avatarColor, role, myRefCode, referredById, now]
   );
+
+  if (referredById) {
+    await createNotification({
+      userId: referredById,
+      actorId: id,
+      type: 'follow',
+      entityType: 'user',
+      entityId: username,
+      message: `${displayName} joined Logiveil using your invite link! 🎉`,
+    });
+  }
 
   const created = await db.get(`SELECT * FROM users WHERE id = ?`, [id]);
   await createSession(res, id);
@@ -1282,7 +1306,8 @@ app.get('/api/admin/overview', requireStaff, wrap(async (_req, res) => {
     openReports: num((await db.get(`SELECT COUNT(*) as cnt FROM reports WHERE status = 'open'`))?.cnt),
   };
   const announcement = (await db.get(`SELECT value FROM site_settings WHERE key = 'announcement'`))?.value || '';
-  res.json({ stats, announcement });
+  const dailyPrompt = (await db.get(`SELECT value FROM site_settings WHERE key = 'daily_prompt'`))?.value || '';
+  res.json({ stats, announcement, dailyPrompt });
 }));
 
 app.get('/api/admin/users', requireStaff, wrap(async (req, res) => {
@@ -1353,13 +1378,26 @@ app.patch('/api/admin/reports/:id', requireStaff, wrap(async (req, res) => {
 }));
 
 app.patch('/api/admin/settings', requireOwner, wrap(async (req, res) => {
-  const announcement = String(req.body.announcement ?? '').trim().slice(0, 280);
-  await db.run(
-    `INSERT INTO site_settings (key, value) VALUES ('announcement', ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    [announcement]
-  );
-  res.json({ announcement });
+  const out = {};
+  if (req.body.announcement !== undefined) {
+    const announcement = String(req.body.announcement ?? '').trim().slice(0, 280);
+    await db.run(
+      `INSERT INTO site_settings (key, value) VALUES ('announcement', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [announcement]
+    );
+    out.announcement = announcement;
+  }
+  if (req.body.dailyPrompt !== undefined) {
+    const dailyPrompt = String(req.body.dailyPrompt ?? '').trim().slice(0, 220);
+    await db.run(
+      `INSERT INTO site_settings (key, value) VALUES ('daily_prompt', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [dailyPrompt]
+    );
+    out.dailyPrompt = dailyPrompt;
+  }
+  res.json(out);
 }));
 
 // -------------------- DISCOVER --------------------

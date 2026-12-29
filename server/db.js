@@ -129,6 +129,8 @@ export async function initSchema() {
       banner_url TEXT,
       role TEXT NOT NULL DEFAULT 'user',
       is_banned INTEGER DEFAULT 0,
+      referral_code TEXT UNIQUE,
+      referred_by TEXT,
       created_at ${intType} NOT NULL
     );
 
@@ -376,13 +378,24 @@ export async function initSchema() {
   if (isPostgres) {
     await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user';`);
     await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned INTEGER DEFAULT 0;`);
+    await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code TEXT;`);
+    await db.exec(`ALTER TABLE users ADD COLUMN IF NOT EXISTS referred_by TEXT;`);
   } else {
     const userCols = (await db.all(`PRAGMA table_info(users)`)).map((c) => c.name);
     if (!userCols.includes('role')) await db.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';`);
     if (!userCols.includes('is_banned')) await db.exec(`ALTER TABLE users ADD COLUMN is_banned INTEGER DEFAULT 0;`);
+    if (!userCols.includes('referral_code')) await db.exec(`ALTER TABLE users ADD COLUMN referral_code TEXT;`);
+    if (!userCols.includes('referred_by')) await db.exec(`ALTER TABLE users ADD COLUMN referred_by TEXT;`);
+  }
+
+  // Backfill referral_code for any existing users who don't have one yet
+  const missingRef = await db.all(`SELECT id FROM users WHERE referral_code IS NULL OR referral_code = ''`);
+  for (const row of missingRef) {
+    await db.run(`UPDATE users SET referral_code = ? WHERE id = ?`, [generateInviteCode(), row.id]);
   }
 
   await db.run(`INSERT INTO site_settings (key, value) VALUES ('announcement', '') ON CONFLICT (key) DO NOTHING`);
+  await db.run(`INSERT INTO site_settings (key, value) VALUES ('daily_prompt', '') ON CONFLICT (key) DO NOTHING`);
 }
 
 export function extractHashtags(text) {

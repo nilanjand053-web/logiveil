@@ -8,6 +8,8 @@ export function ComposerModal({
   communities,
   defaultCommunityId = '',
   defaultTone = 'thought',
+  defaultTitle = '',
+  defaultBody = '',
   openAudioInitially = false,
   quotePost = null,
   editPost = null,
@@ -17,8 +19,8 @@ export function ComposerModal({
   const isEditing = Boolean(editPost);
   const [communityId, setCommunityId] = useState(defaultCommunityId || '');
   const [tone, setTone] = useState(editPost?.tone || defaultTone);
-  const [title, setTitle] = useState(editPost?.title || '');
-  const [body, setBody] = useState(editPost?.body || '');
+  const [title, setTitle] = useState(editPost?.title || defaultTitle || '');
+  const [body, setBody] = useState(editPost?.body || defaultBody || '');
   const [images, setImages] = useState([]);
   const [showAudio, setShowAudio] = useState(openAudioInitially || defaultTone === 'audio');
   const [audio, setAudio] = useState(null);

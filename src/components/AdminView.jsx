@@ -3,14 +3,16 @@ import { Crown, Shield, Trash2, Ban, Check, X, Megaphone, Search, Users, Flag } 
 import { Avatar } from './Avatar.jsx';
 import { api, formatRelativeTime } from '../lib/constants.js';
 
-export function AdminView({ currentUser, onAnnouncementUpdated, onOpenProfile, showToast }) {
+export function AdminView({ currentUser, onAnnouncementUpdated, onDailyPromptUpdated, onOpenProfile, showToast }) {
   const [tab, setTab] = useState('overview'); // 'overview' | 'reports' | 'users'
   const [stats, setStats] = useState(null);
   const [announcement, setAnnouncement] = useState('');
+  const [dailyPrompt, setDailyPrompt] = useState('');
   const [reports, setReports] = useState([]);
   const [users, setUsers] = useState([]);
   const [userSearch, setUserSearch] = useState('');
   const [savingBanner, setSavingBanner] = useState(false);
+  const [savingPrompt, setSavingPrompt] = useState(false);
 
   const isOwner = currentUser?.role === 'owner';
 
@@ -19,6 +21,7 @@ export function AdminView({ currentUser, onAnnouncementUpdated, onOpenProfile, s
       const data = await api('/api/admin/overview');
       setStats(data.stats);
       setAnnouncement(data.announcement || '');
+      setDailyPrompt(data.dailyPrompt || '');
     } catch (err) {
       showToast(err.message);
     }
@@ -64,6 +67,23 @@ export function AdminView({ currentUser, onAnnouncementUpdated, onOpenProfile, s
       showToast(err.message);
     } finally {
       setSavingBanner(false);
+    }
+  };
+
+  const saveDailyPrompt = async (e) => {
+    e.preventDefault();
+    setSavingPrompt(true);
+    try {
+      const data = await api('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ dailyPrompt }),
+      });
+      onDailyPromptUpdated?.(data.dailyPrompt);
+      showToast(data.dailyPrompt ? 'Daily debate prompt updated!' : 'Reverted to automatic daily prompt');
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setSavingPrompt(false);
     }
   };
 
@@ -159,6 +179,30 @@ export function AdminView({ currentUser, onAnnouncementUpdated, onOpenProfile, s
                 />
                 <button type="submit" className="btn-primary" disabled={savingBanner}>
                   {savingBanner ? 'Saving…' : 'Update Banner'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {isOwner && (
+            <form className="side-card" style={{ marginTop: 14 }} onSubmit={saveDailyPrompt}>
+              <h3 className="side-card-title">
+                🔥 Custom Daily Debate Prompt
+              </h3>
+              <p style={{ fontSize: '0.84rem', color: 'var(--ink-muted)', margin: '0 0 10px' }}>
+                Override today&apos;s automatic debate question shown at the top of the Home Feed. Leave blank to auto-rotate daily!
+              </p>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="input"
+                  style={{ flex: 1, minWidth: 220 }}
+                  placeholder="e.g. What is the single most overrated food in India?"
+                  value={dailyPrompt}
+                  onChange={(e) => setDailyPrompt(e.target.value)}
+                  maxLength={220}
+                />
+                <button type="submit" className="btn-secondary" disabled={savingPrompt}>
+                  {savingPrompt ? 'Saving…' : 'Set Prompt'}
                 </button>
               </div>
             </form>

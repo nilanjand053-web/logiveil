@@ -2381,3 +2381,61 @@ a {
 .mobile-search-panel {
   margin-bottom: 14px;
 }
+
+/* -------------------- VIRAL GROWTH FEATURES -------------------- */
+.install-app-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 14px;
+  border-radius: var(--radius-full);
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.2), rgba(37, 99, 235, 0.2));
+  border: 1px solid rgba(147, 83, 255, 0.55);
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-weight: 700;
+  transition: filter 0.15s, border-color 0.15s, transform 0.12s;
+}
+.install-app-btn:hover {
+  border-color: var(--blue);
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+}
+
+.daily-prompt-card {
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.2), rgba(37, 99, 235, 0.16), rgba(255, 122, 26, 0.15));
+  border: 1px solid rgba(147, 83, 255, 0.5);
+  border-radius: var(--radius-lg);
+  padding: 15px 18px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-sm);
+}
+.daily-prompt-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.daily-prompt-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+.daily-prompt-text {
+  font-family: var(--font-display);
+  font-size: 1.12rem;
+  font-weight: 600;
+  line-height: 1.32;
+  color: var(--ink);
+}
+
+.invite-card {
+  background: linear-gradient(155deg, rgba(124, 58, 237, 0.14), var(--surface) 60%, rgba(255, 122, 26, 0.08));
+  border-color: rgba(147, 83, 255, 0.42);
+}

@@ -43,6 +43,7 @@ export function ProfileView({
   onReportPost,
   onReportUser,
   onShare,
+  onShareCard,
   onOpenLightbox,
   showToast,
 }) {
@@ -192,6 +193,9 @@ export function ProfileView({
             {profile.displayName}
             {profile.role === 'owner' && <span className="role-badge owner"><Crown size={12} /> Owner</span>}
             {profile.role === 'moderator' && <span className="role-badge mod"><Shield size={12} /> Moderator</span>}
+            {profile.referralCount > 0 && (
+              <span className="role-badge mod">🔥 {profile.referralCount} {profile.referralCount === 1 ? 'Invite' : 'Invites'}</span>
+            )}
           </h1>
           <div style={{ fontSize: '0.84rem', color: 'var(--ink-faint)', fontWeight: 600, marginBottom: 8 }}>
             @{profile.username}
@@ -230,6 +234,27 @@ export function ProfileView({
               <strong>{profile.postCount}</strong> <span style={{ color: 'var(--ink-faint)' }}>{profile.postCount === 1 ? 'Post' : 'Posts'}</span>
             </span>
           </div>
+
+          {isMe && profile.referralCode && (
+            <div style={{ marginTop: 14, padding: '10px 14px', borderRadius: 12, background: 'var(--bg)', border: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <div style={{ fontSize: '0.82rem' }}>
+                <strong style={{ color: 'var(--purple)' }}>Invite Friends:</strong>{' '}
+                <span style={{ color: 'var(--ink-muted)' }}>{window.location.origin}/?ref={profile.referralCode}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '5px 12px', fontSize: '0.76rem' }}
+                onClick={() => {
+                  const link = `${window.location.origin}/?ref=${profile.referralCode}`;
+                  navigator.clipboard?.writeText(link).catch(() => {});
+                  showToast('Personal invite link copied!');
+                }}
+              >
+                Copy Invite Link
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -266,6 +291,7 @@ export function ProfileView({
               onQuote={onQuotePost}
               onReport={onReportPost}
               onShare={onShare}
+              onShareCard={onShareCard}
               onOpenLightbox={onOpenLightbox}
             />
           ))

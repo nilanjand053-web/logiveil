@@ -26,6 +26,9 @@ import {
   UserPlus,
   Crown,
   Megaphone,
+  Download,
+  Copy,
+  Share2,
 } from 'lucide-react';
 import { AudioProvider, useAudioPlayer } from './context/AudioContext.jsx';
 import { Avatar } from './components/Avatar.jsx';
@@ -42,7 +45,8 @@ import { PeopleView } from './components/PeopleView.jsx';
 import { AdminView } from './components/AdminView.jsx';
 import { ReportModal } from './components/ReportModal.jsx';
 import { LegalModal } from './components/LegalModal.jsx';
-import { api, TONES, COMMUNITY_CATEGORIES, formatDuration } from './lib/constants.js';
+import { ShareCardModal } from './components/ShareCardModal.jsx';
+import { api, TONES, COMMUNITY_CATEGORIES, formatDuration, getDailyPrompt } from './lib/constants.js';
 
 function MiniAudioBar() {
   const player = useAudioPlayer();
@@ -102,7 +106,11 @@ function LogiveilApp() {
   });
   const [badges, setBadges] = useState({ unreadNotifs: 0, unreadMessages: 0 });
   const [announcement, setAnnouncement] = useState('');
+  const [customDailyPrompt, setCustomDailyPrompt] = useState('');
   const [loadingPosts, setLoadingPosts] = useState(true);
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(false);
 
   // Navigation state
   const [view, setView] = useState('home'); // 'home' | 'communities' | 'community' | 'groups' | 'messages' | 'notifications' | 'people' | 'audio' | 'saved' | 'profile'
@@ -129,6 +137,7 @@ function LogiveilApp() {
   const [authModalMode, setAuthModalMode] = useState(null); // 'login' | 'register' | null
   const [reportTarget, setReportTarget] = useState(null); // { targetType, targetId, targetLabel } | null
   const [legalTab, setLegalTab] = useState(null); // 'privacy' | 'terms' | 'safety' | null
+  const [shareCardPost, setShareCardPost] = useState(null);
   const [lightboxUrl, setLightboxUrl] = useState(null);
   const [toast, setToast] = useState('');
 
@@ -167,6 +176,7 @@ function LogiveilApp() {
       setCommunities(commRes.communities || []);
       setDiscover(discRes);
       setAnnouncement(setRes.settings?.announcement || '');
+      setCustomDailyPrompt(setRes.settings?.daily_prompt || '');
       if (meRes.user) {
         api('/api/badges').then(setBadges).catch(() => {});
       } else {
@@ -299,11 +309,57 @@ function LogiveilApp() {
     }
   };
 
+  // Capture ?ref=CODE invite referral links + PWA install prompt
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ref = params.get('ref');
+    if (ref && /^[a-z0-9]{4,16}$/i.test(ref)) {
+      localStorage.setItem('logiveil-ref', ref.toUpperCase());
+    }
+    const standalone = window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    setIsInstalled(Boolean(standalone));
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    const onInstalled = () => {
+      setIsInstalled(true);
+      setInstallPrompt(null);
+      showToast('Logiveil installed on your device! 🎉');
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, [showToast]);
+
+  const handleInstallClick = async () => {
+    if (installPrompt) {
+      installPrompt.prompt();
+      const res = await installPrompt.userChoice.catch(() => null);
+      if (res?.outcome === 'accepted') setInstallPrompt(null);
+      return;
+    }
+    setShowInstallHelp(true);
+  };
+
+  const dailyPromptObj = customDailyPrompt
+    ? { tone: 'critical', text: customDailyPrompt }
+    : getDailyPrompt();
+
+  const personalInviteUrl = user?.referralCode
+    ? `${window.location.origin}/?ref=${user.referralCode}`
+    : window.location.origin;
+
   const openComposer = (opts = {}) => {
     if (!user) return requireAuth();
     setComposerState({
       tone: opts.tone || 'thought',
       communityId: opts.communityId !== undefined ? opts.communityId : view === 'community' ? activeCommunity?.id || '' : '',
+      defaultTitle: opts.defaultTitle || '',
+      defaultBody: opts.defaultBody || '',
       openAudio: Boolean(opts.openAudio),
       quotePost: opts.quotePost || null,
       editPost: opts.editPost || null,
@@ -363,7 +419,7 @@ function LogiveilApp() {
   };
 
   const handleShare = (post) => {
-    const url = `${window.location.origin}/?post=${post.id}`;
+    const url = `${window.location.origin}/?post=${post.id}${user?.referralCode ? `&ref=${user.referralCode}` : ''}`;
     navigator.clipboard?.writeText(url).catch(() => {});
     showToast('Post link copied!');
   };
@@ -553,6 +609,12 @@ function LogiveilApp() {
           <Plus size={18} /> New Post
         </button>
 
+        {!isInstalled && (
+          <button type="button" className="install-app-btn" onClick={handleInstallClick}>
+            <Download size={16} /> Install Logiveil App
+          </button>
+        )}
+
         {communities.length > 0 && (
           <div>
             <div className="sidebar-section-header">
@@ -734,6 +796,28 @@ function LogiveilApp() {
                   </button>
                 </div>
               )}
+            </div>
+
+            <div className="daily-prompt-card">
+              <div className="daily-prompt-top">
+                <span className="daily-prompt-badge">🔥 Daily Prompt</span>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ padding: '6px 14px', fontSize: '0.78rem' }}
+                  onClick={() =>
+                    openComposer({
+                      tone: dailyPromptObj.tone,
+                      defaultTitle: dailyPromptObj.text,
+                      defaultBody: '#DailyPrompt ',
+                      openAudio: dailyPromptObj.tone === 'audio',
+                    })
+                  }
+                >
+                  Drop Your Take
+                </button>
+              </div>
+              <div className="daily-prompt-text">{dailyPromptObj.text}</div>
             </div>
 
             <div className="quick-composer">
@@ -967,6 +1051,7 @@ function LogiveilApp() {
           <AdminView
             currentUser={user}
             onAnnouncementUpdated={setAnnouncement}
+            onDailyPromptUpdated={setCustomDailyPrompt}
             onOpenProfile={openProfile}
             showToast={showToast}
           />
@@ -995,6 +1080,7 @@ function LogiveilApp() {
             onReportPost={(p) => (user ? setReportTarget({ targetType: 'post', targetId: p.id, targetLabel: p.title || p.body.slice(0, 100) }) : requireAuth())}
             onReportUser={(u) => (user ? setReportTarget({ targetType: 'user', targetId: u.id, targetLabel: `${u.displayName} (@${u.username})` }) : requireAuth())}
             onShare={handleShare}
+            onShareCard={setShareCardPost}
             onOpenLightbox={setLightboxUrl}
             showToast={showToast}
           />
@@ -1061,6 +1147,7 @@ function LogiveilApp() {
                   onQuote={(p) => openComposer({ quotePost: p })}
                   onReport={(p) => (user ? setReportTarget({ targetType: 'post', targetId: p.id, targetLabel: p.title || p.body.slice(0, 100) }) : requireAuth())}
                   onShare={handleShare}
+                  onShareCard={setShareCardPost}
                   onOpenLightbox={setLightboxUrl}
                 />
               ))
@@ -1247,6 +1334,49 @@ function LogiveilApp() {
             </section>
           )}
 
+          <section className="side-card invite-card">
+            <h3 className="side-card-title">
+              <Sparkles size={17} style={{ color: 'var(--accent)' }} /> Invite Friends
+            </h3>
+            <p style={{ fontSize: '0.8rem', color: 'var(--ink-muted)', margin: '0 0 10px' }}>
+              {user
+                ? `Share your link — ${user.referralCount || 0} ${(user.referralCount || 0) === 1 ? 'friend has' : 'friends have'} joined with your code!`
+                : 'Grow Logiveil! Sign in to get your personal invite link and track who joins.'}
+            </p>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ flex: 1, padding: '8px 12px', fontSize: '0.78rem' }}
+                onClick={() => {
+                  navigator.clipboard?.writeText(personalInviteUrl).catch(() => {});
+                  showToast(user ? 'Personal invite link copied!' : 'Logiveil link copied!');
+                }}
+              >
+                <Copy size={13} /> Copy Link
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ padding: '8px 12px', fontSize: '0.78rem' }}
+                onClick={() => {
+                  if (navigator.share) {
+                    navigator.share({
+                      title: 'Join me on Logiveil',
+                      text: 'Share thoughts, stories, debates & voice notes on Logiveil!',
+                      url: personalInviteUrl,
+                    }).catch(() => {});
+                  } else {
+                    navigator.clipboard?.writeText(personalInviteUrl).catch(() => {});
+                    showToast('Invite link copied!');
+                  }
+                }}
+              >
+                <Share2 size={13} /> Share
+              </button>
+            </div>
+          </section>
+
           <section className="side-card">
             <h3 className="side-card-title">
               <Compass size={17} style={{ color: 'var(--blue)' }} /> {discover.topCommunities?.length ? 'Communities' : 'Start Something'}
@@ -1338,6 +1468,7 @@ function LogiveilApp() {
           onDeletePost={handleDeletePost}
           onQuotePost={(p) => openComposer({ quotePost: p })}
           onShare={handleShare}
+          onShareCard={setShareCardPost}
           onOpenLightbox={setLightboxUrl}
           onCommentCountChange={handleCommentCountChange}
         />
@@ -1348,6 +1479,8 @@ function LogiveilApp() {
           communities={communities}
           defaultCommunityId={composerState.communityId}
           defaultTone={composerState.tone}
+          defaultTitle={composerState.defaultTitle}
+          defaultBody={composerState.defaultBody}
           openAudioInitially={composerState.openAudio}
           quotePost={composerState.quotePost}
           editPost={composerState.editPost}
@@ -1421,6 +1554,38 @@ function LogiveilApp() {
             showToast('Report submitted — thank you for keeping Logiveil safe.');
           }}
         />
+      )}
+
+      {shareCardPost && (
+        <ShareCardModal
+          post={shareCardPost}
+          currentUser={user}
+          onClose={() => setShareCardPost(null)}
+          showToast={showToast}
+        />
+      )}
+
+      {showInstallHelp && (
+        <div className="modal-backdrop" onClick={() => setShowInstallHelp(false)}>
+          <div className="modal-panel narrow" role="dialog" aria-modal="true" aria-label="Install Logiveil App" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <img src="/icon.svg?v=2" alt="Logiveil" style={{ width: 30, height: 30, borderRadius: 8 }} />
+                Install Logiveil App
+              </h2>
+              <button type="button" className="icon-btn" onClick={() => setShowInstallHelp(false)}><X size={20} /></button>
+            </div>
+            <div className="modal-body" style={{ fontSize: '0.9rem', lineHeight: 1.6, color: 'var(--ink-muted)' }}>
+              <p style={{ marginTop: 0 }}>Install Logiveil right on your home screen for free—no app store needed:</p>
+              <p><strong style={{ color: 'var(--ink)' }}>Android (Chrome):</strong> Tap <strong>⋮</strong> (top-right) → <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
+              <p><strong style={{ color: 'var(--ink)' }}>iPhone / iPad (Safari):</strong> Tap the <strong>Share</strong> button → <strong>Add to Home Screen</strong>.</p>
+              <p style={{ marginBottom: 0 }}><strong style={{ color: 'var(--ink)' }}>PC / Laptop (Chrome / Edge):</strong> Click the <strong>Install</strong> icon inside the right side of the address bar.</p>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn-primary" onClick={() => setShowInstallHelp(false)}>Got it</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {legalTab && <LegalModal initialTab={legalTab} onClose={() => setLegalTab(null)} />}
